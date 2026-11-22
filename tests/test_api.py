@@ -154,6 +154,19 @@ class TestReadingsEndpoint:
 
         asyncio.run(_test())
 
+    def test_provider_enum_is_a_static_iterable(self, tmp_path):
+        app, _ = _create_app_with_db(tmp_path, configured_providers=Provider)
+
+        async def exercise():
+            async with _client(app) as client:
+                response = await client.get(
+                    "/readings", headers={"Authorization": f"Bearer {API_KEY}"},
+                )
+                assert response.status_code == 200
+                assert [item["provider"] for item in response.json()] == [p.value for p in Provider]
+
+        asyncio.run(exercise())
+
     def test_runtime_account_removal_hides_cached_reading(self, tmp_path):
         configured = [Provider.OLLAMA]
         app, db = _create_app_with_db(tmp_path, configured_providers=lambda: iter(configured))
@@ -168,7 +181,9 @@ class TestReadingsEndpoint:
                 configured.clear()
                 assert (await client.get(capacity_path, headers=headers)).status_code == 404
                 assert (await client.get("/readings", headers=headers)).json() == []
-                assert 'data-provider="ollama"' not in (await client.get("/dashboard")).text
+                dashboard = await client.get("/dashboard")
+                assert dashboard.status_code == 200
+                assert 'data-provider="ollama"' not in dashboard.text
                 assert Provider.OLLAMA in db.get_latest_readings()
 
         asyncio.run(exercise())

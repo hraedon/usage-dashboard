@@ -514,8 +514,9 @@ def create_app(
     # never configured is omitted entirely rather than fabricated as "offline",
     # so a real outage (configured but not reporting) is distinguishable from
     # an absent config (WI-003). A callable follows runtime enrollment while
-    # static iterables retain their startup snapshot semantics.
-    if callable(configured_providers):
+    # static iterables retain their startup snapshot semantics, including
+    # enum classes that are both iterable and callable.
+    if callable(configured_providers) and not isinstance(configured_providers, Iterable):
         provider_source = configured_providers
     else:
         configured = tuple(Provider if configured_providers is None else configured_providers)

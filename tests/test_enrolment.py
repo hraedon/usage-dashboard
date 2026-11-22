@@ -264,7 +264,9 @@ def test_runtime_enrolment_updates_every_current_reading_surface(tmp_path, monke
             assert before.status_code == 404
             assert before.json()["detail"] == "account_not_configured"
             assert (await client.get(readings_path, headers=operator)).json() == []
-            assert 'data-provider="ollama"' not in (await client.get("/dashboard")).text
+            dashboard = await client.get("/dashboard")
+            assert dashboard.status_code == 200
+            assert 'data-provider="ollama"' not in dashboard.text
 
             enrolled = await client.post(
                 "/internal/v1/login/credential",
