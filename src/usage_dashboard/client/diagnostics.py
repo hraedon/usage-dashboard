@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 
 from usage_dashboard.client import readings_cache as cache
 
+# The row appears exactly when the panel is correcting its countdowns.
+from usage_dashboard.client.cache_view import CLOCK_CORRECTION_MIN_SECONDS
+
 logger = logging.getLogger(__name__)
 
 # A worker that has not published a status since its own promised next poll
@@ -96,6 +99,10 @@ class Diagnostics:
     # The cellular readings worker's last published status (Plan 010), or None
     # where the worker is not installed.
     cellular: "cache.WorkerStatus | None" = None
+    # How far the server's clock is ahead of this unit's (seconds; negative
+    # when the unit runs ahead), where the readings worker has published a
+    # reference this boot; None otherwise.
+    clock_skew: float | None = None
 
 
 @dataclass(frozen=True)
@@ -212,8 +219,31 @@ def diagnostic_lines(diag: Diagnostics, now: datetime) -> list[DiagLine]:
 
     if diag.change is not None and diag.change.when is not None:
         lines.append(DiagLine("Changed", format_ago(diag.change.when, now)))
+    lines.extend(clock_lines(diag.clock_skew))
     lines.extend(cellular_lines(diag.cellular, now))
     return lines
+
+
+def clock_lines(skew: float | None) -> list[DiagLine]:
+    """A "Clock" row when this unit's clock is off from the server's by enough
+    that the panel corrects for it — the usual state of a Pi on cellular, which
+    has no real-time clock and no time sync until Wi-Fi returns."""
+    if skew is None or abs(skew) < CLOCK_CORRECTION_MIN_SECONDS:
+        return []
+    direction = "behind" if skew > 0 else "ahead"
+    return [DiagLine("Clock", f"{_span(abs(skew))} {direction} · corrected", warn=True)]
+
+
+def _span(seconds: float) -> str:
+    total = int(seconds)
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
 
 
 _CELLULAR_STATE_LABELS = {
@@ -351,6 +381,7 @@ def gather(
     state_dir: Path | None,
     server_url: str = "",
     cellular_dir: Path | None = None,
+    clock_skew: float | None = None,
 ) -> Diagnostics:
     """Snapshot the unit's diagnostics. Cheap enough to call when the overlay
     opens; every piece degrades to a blank/`—` rather than raising. Time-relative
@@ -370,4 +401,5 @@ def gather(
         check=check,
         change=change,
         cellular=cache.read_status(cellular_dir) if cellular_dir else None,
+        clock_skew=clock_skew,
     )

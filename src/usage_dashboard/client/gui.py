@@ -16,7 +16,8 @@ import os
 import signal
 import sys
 import threading
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ import pygame
 
 from usage_dashboard.client import diagnostics as diag
 from usage_dashboard.client import format as fmt
+from usage_dashboard.client import wifi
 from usage_dashboard.client.backlight import Backlight
 from usage_dashboard.client.brightness import (
     level_for_step,
@@ -69,6 +71,8 @@ _BTN_BG = (45, 45, 45)
 _REFRESH_PENDING_BG = (92, 72, 10)
 # How long the refresh result ("refreshed"/"refresh failed") stays on screen.
 _REFRESH_FEEDBACK_MS = 6000
+# How long the Wi-Fi button shows its result before reverting to its label.
+_WIFI_RESULT_MS = 10000
 _MIN_BAR_TRACK_W = 24
 
 # Nominal pygame font sizes are not glyph sizes: the default font renders an
@@ -175,6 +179,8 @@ class DashboardGui:
         server_url: str = "",
         status_dir: Path | None = None,
         cache_view: CacheView | None = None,
+        wifi_helper: str | None = None,
+        wifi_runner: Callable[..., Any] | None = None,
     ) -> None:
         self._fetcher = fetcher
         screen = pygame.display.get_surface()
@@ -229,6 +235,9 @@ class DashboardGui:
         self._cellular = cache_view
         self._on_cellular = False
         self._shown_success_at: datetime | None = None
+        # This frame's UTC time for countdowns: the wall clock plus any
+        # correction from the server clock reference (see _clock_correction).
+        self._utc_now: datetime = datetime.now(timezone.utc)
         # On-demand refresh (WI-012): a tap on the status-bar refresh button
         # POSTs /refresh in a background thread; the button stays highlighted
         # while it's in flight so the tap reads as acknowledged.
@@ -239,6 +248,14 @@ class DashboardGui:
         # the rest of the day.
         self._refresh_feedback_until = 0
         self._refresh_thread: threading.Thread | None = None
+        # "Reconnect Wi-Fi" in the status overlay (WI-043): shown only where
+        # the root helper is installed; runs it once per tap, in a thread.
+        self._wifi_helper = wifi_helper
+        self._wifi_runner = wifi_runner
+        self._wifi_pending = False
+        self._wifi_result: wifi.WifiResult | None = None
+        self._wifi_result_until = 0
+        self._wifi_thread: threading.Thread | None = None
         # While dark we tick slowly to save CPU but still pump touch events.
         self._sleep_fps = 4
         # Fonts scale from the short edge.  Height-only scaling made the
@@ -396,13 +413,67 @@ class DashboardGui:
         """Route a tap while the status overlay is open: the right-column
         ``−``/``+`` nudge brightness; a tap outside the card closes it; taps on
         the diagnostics column or the readout do nothing."""
-        overlay = build_status_overlay((self._width, self._height))
-        if overlay.brightness.minus.contains(*pos):
+        overlay = self._status_overlay()
+        if overlay.wifi_button is not None and overlay.wifi_button.contains(*pos):
+            self._start_wifi_reconnect()
+        elif overlay.brightness.minus.contains(*pos):
             self._nudge_brightness(-1)
         elif overlay.brightness.plus.contains(*pos):
             self._nudge_brightness(+1)
         elif not overlay.panel.contains(*pos):
             self._state = ViewState()
+
+    def _status_overlay(self) -> StatusOverlay:
+        return build_status_overlay(
+            (self._width, self._height), wifi=self._wifi_helper is not None
+        )
+
+    def _start_wifi_reconnect(self) -> None:
+        """Ask NetworkManager to reconnect Wi-Fi (WI-043), once per tap."""
+        if self._wifi_pending or self._wifi_helper is None:
+            return
+        self._wifi_pending = True
+        self._wifi_result = None
+        self._wifi_thread = threading.Thread(target=self._run_wifi_reconnect, daemon=True)
+        self._wifi_thread.start()
+
+    def _run_wifi_reconnect(self) -> None:
+        helper = self._wifi_helper
+        assert helper is not None
+        try:
+            if self._wifi_runner is not None:
+                result = wifi.reconnect(helper, self._wifi_runner)
+            else:
+                result = wifi.reconnect(helper)
+            logger.info("Wi-Fi reconnect: %s", result.text)
+            if result.ok:
+                # New addresses for the overlay, and fresh readings over the
+                # normal route rather than at the next poll.
+                self._diag = diag.gather(
+                    self._status_dir,
+                    self._server_url,
+                    cellular_dir=(
+                        self._cellular.state_dir if self._cellular is not None else None
+                    ),
+                    clock_skew=self._clock_skew(),
+                )
+                poll_now = getattr(self._fetcher, "poll_now", None)
+                if callable(poll_now):
+                    poll_now()
+        except Exception as exc:  # never let the button crash the thread
+            logger.warning("Wi-Fi reconnect failed: %s", exc)
+            result = wifi.WifiResult(False, "Wi-Fi failed")
+        self._wifi_result = result
+        self._wifi_result_until = pygame.time.get_ticks() + _WIFI_RESULT_MS
+        self._wifi_pending = False
+
+    def _wifi_button_label(self) -> tuple[str, tuple[int, int, int]]:
+        if self._wifi_pending:
+            return "Connecting Wi-Fi…", fmt.GRAY
+        result = self._wifi_result
+        if result is not None and pygame.time.get_ticks() < self._wifi_result_until:
+            return result.text, (fmt.GREEN if result.ok else fmt.RED)
+        return "Reconnect Wi-Fi", fmt.TEXT
 
     def _tap_position(self, event: pygame.event.Event) -> tuple[int, int] | None:
         if event.type == pygame.MOUSEBUTTONDOWN:
@@ -477,6 +548,7 @@ class DashboardGui:
                         cellular_dir=(
                             self._cellular.state_dir if self._cellular is not None else None
                         ),
+                        clock_skew=self._clock_skew(),
                     )
                     self._double_tap.reset()
                     self._state = ViewState(overlay=True)
@@ -495,7 +567,12 @@ class DashboardGui:
 
     def run(self) -> None:
         while self._running:
-            now = datetime.now()  # local wall clock for the sleep schedule
+            # The unit's clock, corrected to the server's when the readings
+            # worker has shown it to be off (a Pi on cellular has no time
+            # sync). Local for the sleep schedule; UTC for the countdowns.
+            shift = timedelta(seconds=self._clock_correction())
+            now = datetime.now() + shift
+            self._utc_now = datetime.now(timezone.utc) + shift
             # Resolve the active schedule each frame so a remote schedule change
             # (picked up by the fetcher) takes effect without a restart.
             self._schedule = (
@@ -510,6 +587,7 @@ class DashboardGui:
             readings, age, source_label, interval = self._displayed()
             layout = build_main_layout(
                 readings, (self._width, self._height),
+                now=self._utc_now,
                 refresh_interval=interval,
                 tile_overhead=self._tile_overhead,
                 refresh_pending=self._refresh_pending,
@@ -561,6 +639,25 @@ class DashboardGui:
             utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
             age = max(0.0, (utc_now - success_at).total_seconds())
         return shown, age, (SOURCE_LABEL if on_cellular else ""), interval
+
+    def _clock_skew(self) -> float | None:
+        if self._cellular is None:
+            return None
+        try:
+            return self._cellular.clock_skew()
+        except Exception as exc:
+            logger.warning("Ignoring the server clock reference: %s", exc)
+            return None
+
+    def _clock_correction(self) -> float:
+        """Seconds to add to the wall clock (Plan 010 units only; else 0)."""
+        if self._cellular is None:
+            return 0.0
+        try:
+            return self._cellular.clock_correction()
+        except Exception as exc:  # a bad reference must never stop the panel
+            logger.warning("Ignoring the server clock reference: %s", exc)
+            return 0.0
 
     def _report_wake_state(self, dark: bool) -> None:
         """Tell the readings worker whether the panel is lit, so it spends
@@ -1165,7 +1262,9 @@ class DashboardGui:
             work = by_provider.get(Provider.CLAUDE_WORK)
             if work is not None:
                 secondary = ("work", work)
-        detail: DetailLayout = build_detail_layout(reading, secondary=secondary)
+        detail: DetailLayout = build_detail_layout(
+            reading, now=self._utc_now, secondary=secondary
+        )
         pad = max(10, self._width // 30)
         content_w = max(0, self._width - 2 * pad)
         title_text = self._fit_text(self._font_title, detail.title, content_w)
@@ -1214,7 +1313,7 @@ class DashboardGui:
         self._screen.blit(hint, (pad, self._height - hint.get_height() - pad))
 
     def _draw_status_overlay(self) -> None:
-        overlay: StatusOverlay = build_status_overlay((self._width, self._height))
+        overlay: StatusOverlay = self._status_overlay()
         p = overlay.panel
         panel_rect = pygame.Rect(p.x, p.y, p.w, p.h)
         pygame.draw.rect(self._screen, _OVERLAY_BG, panel_rect, border_radius=12)
@@ -1231,6 +1330,8 @@ class DashboardGui:
         )
         self._draw_diagnostics(overlay.diag_rect)
         self._draw_brightness_controls(overlay.brightness)
+        if overlay.wifi_button is not None:
+            self._draw_wifi_button(overlay.wifi_button)
 
         footer_h = max(
             status_overlay_footer_height((self._width, self._height)),
@@ -1246,6 +1347,18 @@ class DashboardGui:
             hint,
             (p.x + (p.w - hint.get_width()) // 2, hint_y),
         )
+
+    def _draw_wifi_button(self, rect: Rect) -> None:
+        text, color = self._wifi_button_label()
+        br = pygame.Rect(rect.x, rect.y, rect.w, rect.h)
+        pygame.draw.rect(self._screen, _BTN_BG, br, border_radius=10)
+        pygame.draw.rect(self._screen, fmt.GRAY, br, width=2, border_radius=10)
+        inset = max(4, rect.h // 6)
+        label = self._font.render(
+            self._fit_text(self._font, text, max(0, rect.w - 2 * inset)), True, color
+        )
+        self._screen.blit(label, (rect.x + (rect.w - label.get_width()) // 2,
+                                  rect.y + (rect.h - label.get_height()) // 2))
 
     def _draw_diagnostics(self, rect: Rect) -> None:
         """Left column: how to reach this unit and whether the updater is happy."""
@@ -1469,6 +1582,7 @@ def main() -> None:
         server_url=server_url,
         status_dir=diag.default_state_dir(),
         cache_view=cache_view,
+        wifi_helper=wifi.available_helper(),
     )
 
     def _handle_sigterm(signum: int, frame: Any) -> None:

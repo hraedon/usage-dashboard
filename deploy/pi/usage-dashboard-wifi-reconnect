@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Root-owned entry point for the diagnostics overlay's "Reconnect Wi-Fi"
+# button (WI-043).
+#
+# deploy/pi/install.sh copies this to /usr/local/bin/usage-dashboard-wifi-reconnect
+# (root:root, 0755) and grants the GUI's run user one sudoers rule for exactly
+# this command with NO arguments (the rule ends in "", which sudo reads as
+# "no arguments allowed"). The GUI calls it through `sudo -n`.
+#
+# Like usage-dashboard-cellular-link, it recovers the venv from the installed
+# updater rather than taking it as an argument, so the run user cannot point it
+# at an interpreter of their own, and hands off to the Python module, where the
+# logic is unit-tested without root.
+set -euo pipefail
+
+UPDATER="/usr/local/bin/usage-dashboard-update"
+
+log() { echo "usage-dashboard-wifi-reconnect: $*" >&2; }
+
+if [ "$#" -ne 0 ]; then
+    log "takes no arguments"
+    exit 2
+fi
+
+VENV="$(sed -n 's/^VENV="\(.*\)"$/\1/p' "$UPDATER" 2>/dev/null | head -1)"
+if [ -z "$VENV" ] || [ ! -x "$VENV/bin/python" ]; then
+    log "could not recover the venv from $UPDATER (run deploy/pi/install.sh once)"
+    exit 2
+fi
+
+# -I: no PYTHON* variables, no user site-packages, no import from the caller's
+# directory — the interpreter runs only what the venv holds.
+exec "$VENV/bin/python" -I -m usage_dashboard.deploy.wifi_reconnect

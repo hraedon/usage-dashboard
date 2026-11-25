@@ -63,6 +63,10 @@ COMPONENTS: tuple[Component, ...] = (
     Component("update.sh", "usr/local/bin/usage-dashboard-update", "script", 0o755, None),
     Component("usage-dashboard-redeploy", "usr/local/bin/usage-dashboard-redeploy",
               "script", 0o755, None),
+    # The sudoers rule that lets the GUI run it is install.sh's alone; this
+    # only keeps an installed helper current.
+    Component("usage-dashboard-wifi-reconnect",
+              "usr/local/bin/usage-dashboard-wifi-reconnect", "script", 0o755, None),
     Component("usage-dashboard-xsession", "usr/local/bin/usage-dashboard-xsession",
               "script", 0o755, GUI_SERVICE),
     Component("goodix-touch-rebind.sh", "usr/local/bin/goodix-touch-rebind.sh",

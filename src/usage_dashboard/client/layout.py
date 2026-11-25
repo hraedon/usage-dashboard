@@ -705,6 +705,9 @@ class StatusOverlay:
     panel: Rect
     diag_rect: Rect
     brightness: BrightnessOverlay
+    # The "Reconnect Wi-Fi" button under the diagnostics (WI-043), or None
+    # where the unit has no reconnect helper.
+    wifi_button: Rect | None = None
 
 
 def status_overlay_padding(size: tuple[int, int]) -> int:
@@ -790,9 +793,12 @@ def build_brightness_overlay(region: Rect) -> BrightnessOverlay:
     )
 
 
-def build_status_overlay(size: tuple[int, int]) -> StatusOverlay:
+def build_status_overlay(size: tuple[int, int], wifi: bool = False) -> StatusOverlay:
     """Centred status card sized as a fraction of the screen, split into a wider
-    left column for diagnostics text and a right column for brightness."""
+    left column for diagnostics text and a right column for brightness.
+
+    With *wifi*, the bottom of the diagnostics column is a full-width
+    "Reconnect Wi-Fi" button and the text area shrinks to make room."""
     width, height = size
     # A 240px-wide fallback display can still fit the diagnostics column and
     # two 44px brightness buttons if the card uses the available width.  Keep
@@ -818,8 +824,21 @@ def build_status_overlay(size: tuple[int, int]) -> StatusOverlay:
     content_h = max(1, inner.h - footer_h)
     right = Rect(right_x, inner.y, inner.x + inner.w - right_x, content_h)
     diag_rect = Rect(diag_rect.x, diag_rect.y, diag_rect.w, content_h)
+    wifi_button: Rect | None = None
+    if wifi:
+        # Level with the bottom of the brightness controls, above the close
+        # hint, so the hint stays a tap-free band.
+        button_h = min(MIN_TOUCH_TARGET + MIN_TOUCH_TARGET // 2, max(1, content_h // 3))
+        button_h = max(min(MIN_TOUCH_TARGET, content_h), button_h)
+        wifi_button = Rect(diag_rect.x, inner.y + content_h - button_h, diag_rect.w, button_h)
+        diag_rect = Rect(
+            diag_rect.x, diag_rect.y, diag_rect.w, max(1, content_h - button_h - pad)
+        )
     return StatusOverlay(
-        panel=panel, diag_rect=diag_rect, brightness=build_brightness_overlay(right)
+        panel=panel,
+        diag_rect=diag_rect,
+        brightness=build_brightness_overlay(right),
+        wifi_button=wifi_button,
     )
 
 

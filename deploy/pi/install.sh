@@ -219,6 +219,10 @@ sudo chmod 755 /usr/local/bin/usage-dashboard-update
 # templating. Inert until update.sh invokes it.
 sudo install -m 0755 "$HERE/usage-dashboard-redeploy" /usr/local/bin/usage-dashboard-redeploy
 
+# Root helper behind the diagnostics overlay's "Reconnect Wi-Fi" button
+# (WI-043). Static; acts only on NetworkManager's Wi-Fi devices.
+sudo install -m 0755 "$HERE/usage-dashboard-wifi-reconnect" /usr/local/bin/usage-dashboard-wifi-reconnect
+
 # Updater sudo rules, each scoped to one exact command (no args): restart the GUI
 # (the app path), and run the redeploy helper (the infra path). The helper itself
 # does the daemon-reload/unit-write/restarts as root once invoked — see WI-016.
@@ -227,6 +231,19 @@ printf '%s\n%s\n' \
     "$RUNUSER ALL=(root) NOPASSWD: /usr/local/bin/usage-dashboard-redeploy" \
     | sudo tee /etc/sudoers.d/usage-dashboard-update >/dev/null
 sudo chmod 440 /etc/sudoers.d/usage-dashboard-update
+
+# The GUI's one sudo rule: the Wi-Fi reconnect helper. The trailing "" means
+# "no arguments", so the GUI can only ever run it exactly as written. Checked
+# with visudo before it goes in, since a bad file in sudoers.d breaks sudo.
+_SUDOERS_TMP="$(mktemp)"
+printf '%s\n' "$RUNUSER ALL=(root) NOPASSWD: /usr/local/bin/usage-dashboard-wifi-reconnect \"\"" \
+    > "$_SUDOERS_TMP"
+if sudo visudo -cf "$_SUDOERS_TMP" >/dev/null; then
+    sudo install -m 0440 -o root -g root "$_SUDOERS_TMP" /etc/sudoers.d/usage-dashboard-wifi
+else
+    echo "WARNING: the Wi-Fi reconnect sudoers rule did not pass visudo; not installed" >&2
+fi
+rm -f "$_SUDOERS_TMP"
 
 sudo systemctl daemon-reload
 # Enable (don't start yet): the GUI needs SERVER_URL/API_KEY first, and a reboot

@@ -52,6 +52,12 @@ REREAD_WAIT_SECONDS = 45.0
 # with it — days, if the step was days.
 FUTURE_TOLERANCE_SECONDS = 300.0
 
+# The wall clock is corrected only when it is at least this far from the
+# server's. Below it the unit's own clock (NTP-disciplined whenever the normal
+# route works) is the better of the two: the server reference has whole-second
+# resolution, and minute-granular countdowns cannot show a smaller error.
+CLOCK_CORRECTION_MIN_SECONDS = 60.0
+
 REFRESHED = "refreshed"
 DEFERRED = "deferred"
 FAILED = "failed"
@@ -79,11 +85,17 @@ class CacheView:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], float] = time.time,
+        clock_monotonic: Callable[[], float] = cache.system_monotonic,
+        boot_id: str | None = None,
     ) -> None:
         self._state_dir = state_dir
         self._now = now
         self._request_dir = state_dir / cache.REQUEST_DIR
         self._reader = cache.CacheReader(state_dir)
+        self._clock_reader = cache.ClockReader(state_dir)
+        self._clock_monotonic = clock_monotonic
+        # Fixed for the life of the process, so read once.
+        self._boot_id = cache.boot_id() if boot_id is None else boot_id
         self._monotonic = monotonic
         self._sleep = sleep
         self._last_touch: float | None = None
@@ -138,6 +150,29 @@ class CacheView:
         """Whether *entry* claims to be newer than now by more than clock noise."""
         now = datetime.fromtimestamp(self._now(), timezone.utc).replace(tzinfo=None)
         return entry.written_at > now + timedelta(seconds=FUTURE_TOLERANCE_SECONDS)
+
+    # -- what time it is ----------------------------------------------------------
+
+    def clock_skew(self) -> float | None:
+        """How far the server's clock is ahead of this unit's wall clock, in
+        seconds (negative when the unit runs ahead), or None without a usable
+        reference from this boot."""
+        ref = self._clock_reader.latest()
+        if ref is None:
+            return None
+        server_now = ref.server_now(self._clock_monotonic(), self._boot_id)
+        if server_now is None:
+            return None
+        return server_now - self._now()
+
+    def clock_correction(self) -> float:
+        """Seconds to add to the wall clock for anything the panel shows as a
+        time of day or a countdown: the skew, once it is large enough to
+        matter, else 0."""
+        skew = self.clock_skew()
+        if skew is None or abs(skew) < CLOCK_CORRECTION_MIN_SECONDS:
+            return 0.0
+        return skew
 
     # -- what the panel is doing ------------------------------------------------
 
