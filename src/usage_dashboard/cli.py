@@ -19,7 +19,6 @@ everywhere agents run.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import re
@@ -28,15 +27,8 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
-from usage_dashboard.claude_credentials import (
-    REQUIRED_SCOPE,
-    ClaudeCredential,
-    ClaudeCredentialError,
-    parse_credentials,
-)
 from usage_dashboard.client.capacity import capacity
 from usage_dashboard.server.codex_app_server import (
     DEFAULT_CODEX_BIN,
@@ -44,7 +36,6 @@ from usage_dashboard.server.codex_app_server import (
     CodexAppServerClient,
     CodexAppServerConfig,
 )
-from usage_dashboard.server.fetch_claude import fetch_claude_usage
 from usage_dashboard.server.fetch_types import FetchAuthError, FetchError
 from usage_dashboard.shared.models import Provider
 
@@ -52,43 +43,18 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Claude enrolment (Plan 009, replacing Plan 005's import)
+# Claude enrolment (Plans 009 & 011)
 #
-# The dashboard implements no Claude OAuth at all. Enrolment drives the
-# *official* Claude Code login inside a staging sibling of the account's
-# persistent CLAUDE_CONFIG_DIR (/data/claude-personal, /data/claude-work),
-# proves the credential can read usage, and then swaps the staging directory
-# into place under the profile lock (cli_home.install_home). The profile then
-# STAYS: it is the credential, and its CLI is the family's only refresher.
-#
-# This inverts Plan 005's rule. There the profile was deleted so that the
-# dashboard could be the one refresher; that left the dashboard speaking
-# Anthropic's undocumented OAuth dialect, and it broke when the token
-# endpoint started requiring a client_id (2026-11-07).
-#
-# Two dependencies remain unsupported and deliberately quarantined: reading
-# `.credentials.json` (see claude_credentials.py) and calling
-# GET /api/oauth/usage. Anthropic exposes no documented subscription-quota API,
-# and `claude setup-token` cannot help — it mints an inference token without
-# the `user:profile` scope that endpoint requires.
+# The dashboard implements no Claude OAuth and never reads `.credentials.json`
+# or calls GET /api/oauth/usage. Enrolment drives `claude auth login --claudeai`
+# inside a staging sibling of `/data/claude-personal` or `/data/claude-work`,
+# verifies live `claude -p /usage` against it, and atomically swaps it into
+# place under the profile lock (cli_home.install_home).
 # ---------------------------------------------------------------------------
 
 DEFAULT_CLAUDE_BIN = "claude"
 # CLI account selector -> account key (claude_profile.DEFAULT_PROFILE_DIRS).
-# The work account resolves and# refreshes independently of the personal one.
 CLAUDE_ACCOUNT_KEYS = {"personal": "claude", "work": "claude_work"}
-_CREDENTIALS_FILENAME = ".credentials.json"
-
-
-def _claude_cli_version(claude_bin: str) -> str | None:
-    """Best-effort `claude --version`, for naming in a schema error."""
-    try:
-        result = subprocess.run(
-            [claude_bin, "--version"], capture_output=True, text=True, timeout=30.0
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() or None
 
 
 # What the interactive login needs beyond the fetcher's allowlist: the
@@ -97,9 +63,9 @@ _CLAUDE_LOGIN_TERMINAL_ENV = ("TERM", "COLUMNS", "LINES")
 
 
 def _claude_login_env(config_dir: str) -> dict[str, str]:
-    """The login child's environment: the same allowlist the fetcher's refresh
-    trigger uses (never the pod's API key or provider secrets; a stray
-    ANTHROPIC_API_KEY would switch the CLI's auth mode), plus the terminal."""
+    """The login child's environment: the same allowlist the fetcher uses
+    (never the pod's API key or provider secrets; a stray ANTHROPIC_API_KEY
+    would switch the CLI's auth mode), plus the terminal."""
     from usage_dashboard.server.claude_profile import cli_env
 
     env = cli_env(config_dir, os.environ.get("HOME") or "/root")
@@ -110,65 +76,20 @@ def _claude_login_env(config_dir: str) -> dict[str, str]:
 
 
 def _run_official_claude_login(claude_bin: str, config_dir: str) -> None:
-    """Run the official login ceremony against an isolated config directory.
-
-    `claude auth login --claudeai` is the documented entry point and works over
-    SSH and in containers by displaying a code the operator pastes back. The
-    caller's TTY is inherited deliberately so that interaction reaches them.
-    """
+    """Run the official login ceremony against an isolated config directory."""
     try:
         result = subprocess.run(
             [claude_bin, "auth", "login", "--claudeai"], env=_claude_login_env(config_dir)
         )
     except OSError as exc:
-        raise ClaudeCredentialError(
+        raise FetchError(
             f"Could not run {claude_bin!r}: {exc}. Is the Claude Code CLI installed?"
         ) from exc
     if result.returncode != 0:
-        raise ClaudeCredentialError(
+        raise FetchError(
             f"Claude Code login exited with status {result.returncode}; "
             "existing credentials were left untouched."
         )
-
-
-def _read_imported_credential(config_dir: str, claude_bin: str) -> ClaudeCredential:
-    """Parse the credential the official login just wrote."""
-    path = Path(config_dir) / _CREDENTIALS_FILENAME
-    if not path.exists():
-        raise ClaudeCredentialError(
-            f"Claude Code wrote no {_CREDENTIALS_FILENAME} in {config_dir}. "
-            "The login did not complete, or this version stores credentials "
-            "elsewhere (a system keychain rather than a file)."
-        )
-    try:
-        raw = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise ClaudeCredentialError(f"Could not read {path}: {exc}") from exc
-    return parse_credentials(raw, cli_version=_claude_cli_version(claude_bin))
-
-
-def _validate_usage_access(credential: ClaudeCredential, provider: Provider) -> None:
-    """Prove the credential can actually read the usage endpoint.
-
-    Checked *before* the store is touched, so a credential that cannot do the
-    dashboard's one job never displaces a working one. The scope check is the
-    cheap gate; the live call is the one that cannot be fooled by absent or
-    optimistic metadata.
-    """
-    if credential.scopes_known and not credential.has_profile_scope:
-        raise ClaudeCredentialError(
-            f"Imported credential lacks the {REQUIRED_SCOPE!r} scope "
-            f"(got: {', '.join(credential.scopes) or 'none'}). "
-            "A `claude setup-token` token cannot be used here — the usage "
-            "endpoint needs a full login."
-        )
-    try:
-        fetch_claude_usage(credential.access_token, provider)
-    except FetchError as exc:
-        raise ClaudeCredentialError(
-            f"Imported credential could not read Claude usage: {exc}. "
-            "Existing credentials were left untouched."
-        ) from exc
 
 
 def login_claude(
@@ -176,12 +97,11 @@ def login_claude(
     config_dir: str | None = None,
     claude_bin: str = DEFAULT_CLAUDE_BIN,
 ) -> None:
-    """Enrol a Claude account via the official Claude Code login (Plan 009).
+    """Enrol a Claude account via the official Claude Code login (Plans 009 & 011).
 
-    Signs in inside a staging directory and, only once the credential is
-    proven to read usage, swaps it in as the account's persistent profile. A
+    Signs in inside a staging directory and, only once live `claude -p /usage`
+    succeeds against it, swaps it in as the account's persistent profile. A
     failed, abandoned or cancelled ceremony never displaces a working login.
-    No token is ever printed.
     """
     try:
         store_key = CLAUDE_ACCOUNT_KEYS[account]
@@ -195,7 +115,11 @@ def login_claude(
     provider = Provider.CLAUDE if store_key == "claude" else Provider.CLAUDE_WORK
     # POSIX-quarantined backend (fcntl-locked profile swap): imported at call
     # time so importing this module stays portable (see the module docstring).
-    from usage_dashboard.server.claude_profile import profile_dir
+    from usage_dashboard.server.claude_profile import (
+        ClaudeProfileConfig,
+        fetch_claude_profile_usage,
+        profile_dir,
+    )
     from usage_dashboard.server.cli_home import install_home, make_staging_home
 
     target = config_dir or profile_dir(store_key)
@@ -205,35 +129,37 @@ def login_claude(
 
     previous_handler = signal.signal(signal.SIGTERM, _raise_on_sigterm)
     staging: str | None = None
+    staging_lock: str | None = None
     try:
-        # A 0700 sibling of the profile, so the swap is a same-filesystem
-        # rename and the credential is never world-readable.
         staging = make_staging_home(target)
+        staging_lock = f"{os.path.abspath(staging)}.lock"
         _run_official_claude_login(claude_bin, staging)
-        credential = _read_imported_credential(staging, claude_bin)
-        _validate_usage_access(credential, provider)
-        # Past this point the verified login goes live. A late cancel must not
-        # turn that into a reported failure (the pane would then skip the
-        # immediate fetch), so ignore SIGTERM for the few remaining lines.
+        reading = fetch_claude_profile_usage(
+            ClaudeProfileConfig(config_dir=staging, binary=claude_bin), provider
+        )
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         install_home(staging, target)
         staging = None
-    except (ClaudeCredentialError, OSError) as exc:
+    except (FetchError, OSError) as exc:
         print(f"\nEnrolment failed: {exc}", file=sys.stderr)
         print("Your existing login, if any, is unchanged.", file=sys.stderr)
         sys.exit(1)
     finally:
-        # A pane cancel arrives as SIGTERM -> SystemExit (_raise_on_sigterm),
-        # which still runs this block; subprocess.run kills the login child.
         if staging is not None:
             signal.signal(signal.SIGTERM, previous_handler)
-            # A ceremony that did not complete must leave no second copy of
-            # a credential family behind.
             shutil.rmtree(staging, ignore_errors=True)
+        if staging_lock is not None:
+            try:
+                os.unlink(staging_lock)
+            except OSError:
+                pass
 
-    plan = credential.subscription_type or "unknown"
-    print(f"\nClaude '{account}' enrolled successfully (plan: {plan}).")
+    print(f"\nClaude '{account}' enrolled and verified.")
     print(f"  profile: {target}  (the Claude Code CLI owns and refreshes it)")
+    if reading.session_percent is not None:
+        print(f"  session: {reading.session_percent:.0f}% used")
+    if reading.weekly_percent is not None:
+        print(f"  weekly: {reading.weekly_percent:.0f}% used")
     print("\nThe /login pane adopts it immediately. From `kubectl exec`, an")
     print("account that was already showing picks it up on its next poll; a")
     print("newly added one needs a restart:")

@@ -13,7 +13,6 @@ from usage_dashboard.server.claude_profile import (
     ClaudeProfileConfig,
     is_enrolled,
     profile_dir,
-    read_credential,
 )
 from usage_dashboard.server.cli_home import home_lock, recover_interrupted_swap
 from usage_dashboard.server.codex_app_server import (
@@ -29,7 +28,6 @@ from usage_dashboard.server.fetch_antigravity import (
     DEFAULT_ANTIGRAVITY_HOME,
     AntigravityConfig,
 )
-from usage_dashboard.server.fetch_types import FetchError
 from usage_dashboard.server.schedule_config import ScheduleConfig
 from usage_dashboard.server.scheduler import FetchScheduler
 from usage_dashboard.server.token_store import TokenStore
@@ -78,36 +76,14 @@ def _resolve_claude_profile(
             return config
         return None
     if token_store.has_entry(store_key):
-        _prune_legacy_claude_entry(token_store, store_key, config_dir, legacy_refresh)
+        token_store.remove(store_key)
+        logger.info(
+            "Removed the pre-Plan-009 %s entry from the token store; the CLI "
+            "profile at %s owns the credential",
+            store_key,
+            config_dir,
+        )
     return config
-
-
-def _prune_legacy_claude_entry(
-    token_store: TokenStore,
-    store_key: str,
-    config_dir: str,
-    legacy_refresh: str | None,
-) -> None:
-    """Drop a pre-Plan-009 store entry once the CLI has demonstrably taken over."""
-    if legacy_refresh:
-        try:
-            current = read_credential(config_dir)
-        except FetchError:
-            return  # unreadable profile: keep the fallback copy
-        if current.refresh_token == legacy_refresh:
-            logger.info(
-                "Keeping the pre-Plan-009 %s store entry until the CLI first "
-                "refreshes the migrated credential",
-                store_key,
-            )
-            return
-    token_store.remove(store_key)
-    logger.info(
-        "Removed the pre-Plan-009 %s entry from the token store; the CLI "
-        "profile at %s owns the credential",
-        store_key,
-        config_dir,
-    )
 
 
 def _resolve_opencode_workspace(

@@ -51,9 +51,12 @@ route in the OpenAPI schema to keep that true.
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
-| `GET /readings` | Bearer token | Returns latest reading per provider as JSON |
-| `GET /history` | Bearer token | Returns stored readings for one provider over a trailing window (`?provider=<name>&hours=<1..168>`, default 24), oldest first |
-| `GET /schedule` | Bearer token | Returns the backlight sleep-schedule spec for the requesting unit (`?unit=<UNIT_ID>`, falling back to the `default` entry), or `null`. See *Backlight sleep schedule* |
+| `GET /api/v1/readings` (legacy `/readings`) | Bearer token | Returns latest reading per provider as JSON |
+| `POST /api/v1/refresh` (legacy `/refresh`) | Bearer token | Triggers an immediate poll across configured providers (rate-limited to once per 60 s) |
+| `GET /api/v1/history` (legacy `/history`) | Bearer token | Returns stored readings for one provider over a trailing window (`?provider=<name>&hours=<1..168>`, default 24), oldest first |
+| `GET /api/v1/schedule` (legacy `/schedule`) | Bearer token | Returns the backlight sleep-schedule spec for the requesting unit (`?unit=<UNIT_ID>`, falling back to the `default` entry), or `null`. See *Backlight sleep schedule* |
+| `GET /api/v1/agent/capacity` | Bearer token (`API_KEY` or `AGENT_API_KEY`) | Read-only cached account-capacity projection for agents ([contract](docs/agent-api.md)) |
+| `GET /login` + `/internal/v1/login/*` | Internal ingress (`/internal/v1/*` bearer-gated) | Browser enrolment pane for Claude, Codex, Antigravity, Ollama, and OpenCode Go |
 | `GET /dashboard` | None | Mobile-friendly HTML view of the same readings (intended for private networks; exposes usage stats only, never credentials) |
 | `GET /health` | None | Health check |
 
@@ -214,15 +217,11 @@ So the dashboard enrols a **dedicated** credential through the official Claude
 Code login, into a persistent profile on the PVC whose CLI is that credential's
 sole refresher (Plan 009) — see *Provider enrolment* below.
 
-> **Support boundary, stated plainly.** Codex usage comes from a supported
-> interface: the official App Server's `account/rateLimits/read`. Claude usage
-> does not. Anthropic publishes no subscription-quota API, so the dashboard
-> reads the undocumented `GET /api/oauth/usage` and parses the credential file
-> Claude Code writes. Both of those dependencies are deliberately quarantined
-> (`fetch_claude.py`, `claude_credentials.py`) and fail closed, but they can
-> break on any Claude Code release. Token *refresh* is no longer one of them:
-> since Plan 009 the official CLI performs it (`claude_profile.py`), so a change
-> to Anthropic's OAuth dialect is absorbed by bumping the pinned CLI.
+> **Support boundary, stated plainly.** Codex, Google Antigravity, and Claude
+> all read usage through their official vendor CLIs (`codex app-server`,
+> `agy -p /usage`, and `claude -p /usage --output-format stream-json`). Each CLI
+> owns its own sign-in, credential files, and refresh on the PVC; the dashboard
+> holds no OAuth tokens and calls no undocumented vendor usage endpoints.
 
 ### Provider enrolment (Plan 005)
 
@@ -265,23 +264,21 @@ production: `offline` → `current` with the pod at zero restarts.
 > Set `CODEX_MODE=disabled`, roll the pod, run the login, then restore
 > `app_server` and roll again.
 
-#### Claude (Plan 009: the CLI owns the credential)
+#### Claude (Plans 009 & 011: the CLI owns credentials and usage reads)
 
 Each account has a persistent Claude Code profile on the PVC —
 `CLAUDE_CONFIG_DIR=/data/claude-personal` and `/data/claude-work`. `login claude`
-runs the *official* Claude Code login inside a staging sibling of that profile,
-checks the credential carries `user:profile` **and** can read the usage
-endpoint, and only then swaps it into place. A failed, abandoned or cancelled
-ceremony is deleted and never displaces a working login.
+runs `claude auth login --claudeai` inside a staging sibling of that profile,
+verifies a live zero-turn `claude -p /usage` read against it, and only then
+swaps it into place. A failed, abandoned or cancelled ceremony is deleted and
+never displaces a working login.
 
-The profile then **stays**: it *is* the credential, and the pod's `claude` CLI
-is the family's only refresher. The dashboard reads the access token from the
-profile's `.credentials.json` on each poll and never talks to a token endpoint.
-When the token is at (or within five minutes of) expiry, or the usage endpoint
-rejects it, the fetcher runs the CLI's zero-turn `claude -p /usage` once
-(~1 s, no model turn, no cost): the CLI refreshes, rotates the refresh token and
-rewrites the file atomically, and the fetcher re-reads it. That happens a few
-times a day per account, not every poll.
+On each poll, the fetcher runs the CLI's zero-turn `claude -p /usage --output-format stream-json --verbose`
+(~1.7 s, ~308 MB peak RSS, no model turn, no cost) and parses the structured
+`usage_report.rate_limits.limits[]` payload directly — the dashboard never opens
+`.credentials.json` or calls Anthropic's OAuth endpoints. If `/usage` omits
+`rate_limits`, the fetcher runs `claude auth status --json` (~0.2 s) to
+distinguish signed-out (`FetchAuthError`) from a transient backend/429 blip.
 
 ```bash
 # personal account

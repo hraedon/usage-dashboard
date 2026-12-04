@@ -10,8 +10,9 @@ result::
 The changelog documents that command as answering "without starting an agent
 turn, spending quota, or leaving a conversation behind".
 
-**Verified against agy 1.4.12 (linux x64, 2026-11-01), not docs.** Keep it
-that way: re-verify every point below on a version bump.
+**Verified against agy 1.5.23 (originally 1.4.12, linux x64, re-verified
+2026-12-04), not docs.** Keep it that way: re-verify every point below on a
+version bump.
 
 - Result: ``command.data.groups[].buckets[]``, each with ``id``, ``window``
   (``"5h"``/``"weekly"``), ``remaining_fraction`` (0-1, *remaining*) and

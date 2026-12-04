@@ -59,19 +59,7 @@ class TestResolveClaudeProfile:
         assert profile == ClaudeProfileConfig(config_dir=str(tmp_path / "personal"))
         assert store.get("claude") == ("old-access", "old-refresh")
 
-    def test_the_legacy_entry_survives_until_the_cli_rotates(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Freshly migrated: the profile still holds the store's refresh
-        # token, so the store copy is the only fallback. Keep it.
-        self._point_at(monkeypatch, tmp_path)
-        self._enrol(tmp_path / "personal", refresh="old-refresh")
-        store = TokenStore(tmp_path / "tokens.json")
-        store.save("claude", "old-access", "old-refresh")
-        assert _resolve_claude_profile(store, "claude", "claude") is not None
-        assert store.get("claude") == ("old-access", "old-refresh")
-
-    def test_the_legacy_entry_is_pruned_once_the_cli_has_rotated(
+    def test_the_legacy_entry_is_pruned_once_a_profile_exists(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         self._point_at(monkeypatch, tmp_path)
@@ -83,17 +71,6 @@ class TestResolveClaudeProfile:
         assert _resolve_claude_profile(store, "claude", "claude") is not None
         assert not store.has_entry("claude")
         assert store.get_credential("ollama") == "cookie"
-
-    def test_an_unreadable_profile_keeps_the_legacy_entry(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._point_at(monkeypatch, tmp_path)
-        (tmp_path / "personal").mkdir()
-        (tmp_path / "personal" / ".credentials.json").write_text("{broken")
-        store = TokenStore(tmp_path / "tokens.json")
-        store.save("claude", "old-access", "old-refresh")
-        _resolve_claude_profile(store, "claude", "claude")
-        assert store.has_entry("claude")
 
     def test_an_interrupted_swap_is_settled_at_startup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -1,39 +1,44 @@
-"""Claude credentials owned by the official Claude Code CLI (Plan 009).
+"""Claude subscription quota via the official Claude Code CLI (Plans 009 & 011).
 
-The Codex/Antigravity ownership model, applied to Claude. Each account has a
-persistent ``CLAUDE_CONFIG_DIR`` on the PVC (``/data/claude-personal``,
-``/data/claude-work``). The official CLI signs in there and is the **only**
-refresher of that credential family: the dashboard never POSTs to a token
-endpoint. What the dashboard still does itself is the usage *read*: it takes
-the access token out of the CLI's ``.credentials.json`` (via the quarantined
-parser in :mod:`usage_dashboard.claude_credentials`) and calls the
-undocumented ``GET /api/oauth/usage``, exactly as before.
+Each account has a persistent ``CLAUDE_CONFIG_DIR`` on the PVC
+(``/data/claude-personal``, ``/data/claude-work``). The official CLI owns the
+sign-in, credential file, and token refresh; this module runs its zero-turn
+print-mode slash command and parses the structured JSONL stream directly —
+never opening ``.credentials.json`` and never calling the undocumented
+``GET /api/oauth/usage`` endpoint::
 
-Facts below were **verified against Claude Code 2.1.276 in the server pod,
-not docs** (Plan 009 WP-1, 2026-11-08). Keep it that way:
+    claude -p /usage \\
+      --output-format stream-json --verbose \\
+      --no-session-persistence \\
+      --setting-sources "" \\
+      --strict-mcp-config \\
+      --tools ""
 
-- ``claude auth status --json`` is NOT a refresh trigger. It is a local read
-  (~0.15 s), never rewrites the file, and reports ``loggedIn: true`` even
-  for an expired access token.
-- ``claude -p /usage --output-format json`` IS one. It is a zero-turn local
-  command (``num_turns == 0``, ``total_cost_usd == 0``, ``local_command ==
-  "usage"``, ~1 s) that calls the API, so with an expired access token the CLI
-  refreshes first. It rotates the refresh token and rewrites
-  ``.credentials.json`` atomically (new inode: temp file + rename), adding
-  ``refreshTokenExpiresAt`` and ``rateLimitTier``.
-- Signed out (no credential file) it exits 0 in ~40 ms with
-  ``is_error: false`` and a session-cost summary instead of usage. So the
-  trigger's output is never trusted as a verdict: success is judged by
-  re-reading the credential file afterwards.
-- ``--no-session-persistence`` stops a ~3 kB transcript per run under
-  ``projects/``. ``HOME`` gains ~6 kB of cache per run, so every run gets a
-  throwaway ``HOME``; the config dir itself holds the credential.
-- ``--bare`` is unusable: it disables OAuth entirely.
-  ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`` breaks ``/usage``.
-- The first run downloads ~4.3 MB (bundled skills) into the config dir, once.
+**Verified against Claude Code 2.1.322 (linux x64, 2026-12-04), not docs.**
+Keep it that way: re-verify every point below on a version bump.
 
-The trigger runs only when the access token is at or near expiry, or after the
-usage endpoint rejects it — a few times a day per account, not per poll.
+- Result: 3 JSONL events (``system/init``, ``assistant``, ``result``). The
+  ``result`` event confirms ``num_turns == 0``, ``duration_api_ms == 0``,
+  ``total_cost_usd == 0``, and ``local_command == "usage"`` (~1.7 s wall time,
+  ~308 MB peak RSS).
+- Quota payload: the ``assistant`` event carries ``usage_report.rate_limits``
+  with a ``limits[]`` list (``session``, ``weekly_all``, ``weekly_scoped``
+  with ``scope.model.display_name``, ``percent``, ISO-8601 UTC ``resets_at``,
+  ``is_active``). A live capture is in ``tests/fixtures/claude_usage_2.1.322.jsonl``.
+- Signed-out vs transient disambiguation: when signed out, ``/usage`` still
+  exits 0 with ``local_command == "usage"`` and ``num_turns == 0``, omitting
+  ``usage_report.rate_limits``. On missing ``rate_limits``, this module runs
+  ``claude auth status --json`` (~0.2 s): ``loggedIn: false`` raises
+  :class:`FetchAuthError`, while ``loggedIn: true`` (or an indeterminate check)
+  raises a transient :class:`FetchError` so a backend/429 blip uses normal
+  exponential backoff instead of parking the tile behind "login required".
+- PVC hygiene: ``--no-session-persistence`` avoids per-run transcripts, each
+  run gets a throwaway ``HOME`` (discarding ~6 kB/run cache), and empty
+  ``session-env/<uuid>/`` directories under ``CLAUDE_CONFIG_DIR`` are swept
+  after each run under the profile lock.
+- ``--bare`` is unusable (disables OAuth), and
+  ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`` must NEVER be set (verified
+  live on 2.1.322 that it suppresses ``rate_limits`` in ``/usage``).
 
 POSIX-only (``fcntl`` via :mod:`cli_home`), like the rest of the server.
 """
@@ -45,27 +50,20 @@ import os
 import signal
 import subprocess
 import tempfile
-import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
-from usage_dashboard.claude_credentials import (
-    ClaudeCredential,
-    ClaudeCredentialError,
-    parse_credentials,
-)
 from usage_dashboard.server.cli_home import home_lock, recover_interrupted_swap
-from usage_dashboard.server.fetch_claude import fetch_claude_usage
-from usage_dashboard.server.fetch_types import FetchAuthError, FetchError
-from usage_dashboard.shared.models import Provider, Reading
+from usage_dashboard.server.fetch_types import FetchAuthError, FetchError, dump_json
+from usage_dashboard.shared.models import Provider, Reading, ReadingStatus, ScopedLimit
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLAUDE_BIN = "claude"
-CREDENTIALS_FILENAME = ".credentials.json"
 
-# Token-store-era account keys -> where each account's CLI profile lives. The
-# env overrides exist for tests and non-default PVC layouts.
+# Account keys -> where each account's CLI profile lives on the PVC. The env
+# overrides exist for tests and non-default PVC layouts.
 DEFAULT_PROFILE_DIRS = {
     "claude": "/data/claude-personal",
     "claude_work": "/data/claude-work",
@@ -76,13 +74,8 @@ PROFILE_DIR_ENV = {
 }
 ACCOUNT_PROVIDERS = {"claude": Provider.CLAUDE, "claude_work": Provider.CLAUDE_WORK}
 
-# Run the trigger once the access token is this close to expiry. The CLI has
-# its own (smaller or equal) buffer; if it declines to refresh a token that is
-# still valid, the fetch simply proceeds with it and the next poll tries again.
-REFRESH_SKEW_SECONDS = 300
-
-# A healthy run takes ~1 s; the bound only has to stop a wedged child from
-# holding the scheduler thread (and the profile lock) indefinitely.
+# A healthy run takes ~1.7 s; the bound stops a wedged child from holding the
+# scheduler thread (and the profile lock) indefinitely.
 _DEFAULT_TIMEOUT = 60.0
 
 # The only environment the child gets: the pod's environment carries the
@@ -93,9 +86,18 @@ _ENV_PASSTHROUGH = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
 )
 
-# A torn read is unlikely (the CLI writes atomically, verified) but cheap to
-# absorb: one short retry before a parse failure is reported.
-_TORN_READ_RETRY_SECONDS = 0.2
+# On a timeout the child gets SIGTERM and this long to exit before SIGKILL. A
+# CLI killed outright between rotating the token server-side and renaming the
+# new file into place would strand the profile on a dead refresh token.
+_KILL_GRACE_SECONDS = 5.0
+
+# Words in an ``is_error`` result that mean the CLI's own auth is broken (a
+# re-login fixes it), as opposed to a transient failure (a retry fixes it).
+_AUTH_HINTS = ("login", "log in", "logged in", "auth", "expired", "invalid_grant", "401", "403")
+
+
+class MissingRateLimitsError(FetchError):
+    """``claude -p /usage`` succeeded with zero turns but omitted ``rate_limits``."""
 
 
 @dataclass(frozen=True)
@@ -112,25 +114,38 @@ def profile_dir(store_key: str) -> str:
     return os.environ.get(PROFILE_DIR_ENV[store_key]) or DEFAULT_PROFILE_DIRS[store_key]
 
 
-def credentials_path(config_dir: str) -> str:
-    return os.path.join(config_dir, CREDENTIALS_FILENAME)
-
-
 def is_enrolled(config_dir: str) -> bool:
-    """True when the profile holds a CLI credential file (signed in)."""
-    return os.path.isfile(credentials_path(config_dir))
+    """True when the profile directory exists and is non-empty (signed in)."""
+    if not os.path.isdir(config_dir):
+        return False
+    try:
+        with os.scandir(config_dir) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
 
 
-def refresh_command(binary: str) -> list[str]:
-    """The exact argv for the zero-turn refresh trigger."""
+def usage_command(binary: str) -> list[str]:
+    """The exact argv for the zero-turn structured usage query."""
     return [
         binary,
         "-p",
         "/usage",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--no-session-persistence",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--tools",
+        "",
     ]
+
+
+def auth_status_command(binary: str) -> list[str]:
+    """The exact argv for the fast local auth-state check."""
+    return [binary, "auth", "status", "--json"]
 
 
 def cli_env(config_dir: str, home: str) -> dict[str, str]:
@@ -139,63 +154,9 @@ def cli_env(config_dir: str, home: str) -> dict[str, str]:
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     env["HOME"] = home
     env["CLAUDE_CONFIG_DIR"] = config_dir
+    env["TZ"] = "UTC"
     env["DISABLE_AUTOUPDATER"] = "1"
     return env
-
-
-def read_credential(config_dir: str) -> ClaudeCredential:
-    """Parse the profile's credential file.
-
-    Raises FetchAuthError when there is none (signed out: re-enrol), and
-    FetchError when it is unreadable or of an unknown shape — a re-login would
-    not fix schema drift, so that must not look like an auth failure.
-    """
-    path = credentials_path(config_dir)
-    for attempt in (1, 2):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                raw = json.load(handle)
-            break
-        except FileNotFoundError as exc:
-            raise FetchAuthError(
-                "Claude is not signed in (no CLI credential in "
-                f"{config_dir}); enrol it from the /login pane"
-            ) from exc
-        except (OSError, ValueError) as exc:
-            if attempt == 2:
-                raise FetchError(
-                    f"Claude CLI credential unreadable: {type(exc).__name__}"
-                ) from exc
-            time.sleep(_TORN_READ_RETRY_SECONDS)
-    try:
-        return parse_credentials(raw)
-    except ClaudeCredentialError as exc:
-        raise FetchError(str(exc)) from exc
-
-
-def _near_expiry(credential: ClaudeCredential, now: float | None = None) -> bool:
-    if credential.expires_at is None:
-        # No expiry recorded: rely on the 401 path.
-        return False
-    now_ms = (time.time() if now is None else now) * 1000
-    return credential.expires_at - now_ms <= REFRESH_SKEW_SECONDS * 1000
-
-
-def _expired(credential: ClaudeCredential, now: float | None = None) -> bool:
-    if credential.expires_at is None:
-        return False
-    now_ms = (time.time() if now is None else now) * 1000
-    return credential.expires_at <= now_ms
-
-
-# On a timeout the child gets SIGTERM and this long to exit before SIGKILL. A
-# CLI killed outright between rotating the token server-side and renaming the
-# new file into place would strand the profile on a dead refresh token.
-_KILL_GRACE_SECONDS = 5.0
-
-# Words in an ``is_error`` result that mean the CLI's own auth is broken (a
-# re-login fixes it), as opposed to a transient failure (a retry fixes it).
-_AUTH_HINTS = ("login", "log in", "auth", "expired", "invalid_grant", "401", "403")
 
 
 def _stop_group(proc: subprocess.Popen[bytes]) -> None:
@@ -212,124 +173,228 @@ def _stop_group(proc: subprocess.Popen[bytes]) -> None:
             continue
 
 
-def run_refresh_trigger(config: ClaudeProfileConfig) -> dict[str, Any]:
-    """Run the zero-turn ``/usage`` command so the CLI refreshes if it must.
+def _prune_empty_session_env(config_dir: str) -> None:
+    """Remove empty ``session-env/<uuid>/`` dirs created by each print-mode run."""
+    session_env = os.path.join(config_dir, "session-env")
+    try:
+        entries = os.listdir(session_env)
+    except OSError:
+        return
+    for name in entries:
+        path = os.path.join(session_env, name)
+        if os.path.isdir(path):
+            try:
+                os.rmdir(path)
+            except OSError:
+                continue
 
-    The caller holds the profile lock. Whether a refresh happened is judged by
-    re-reading the credential file, never from this output (a signed-out CLI
-    also "succeeds"). Raises FetchAuthError only when the CLI itself reports an
-    auth problem, and plain FetchError for anything transient or malformed.
-    Neither the child's stderr nor its result text is ever logged.
-    """
-    with tempfile.TemporaryDirectory(prefix="claude-cli-home-") as home:
+
+def parse_stream_events(raw: str) -> list[dict[str, Any]]:
+    """Parse newline-delimited JSON objects from ``--output-format stream-json``."""
+    events: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or not text.startswith("{"):
+            continue
         try:
-            proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                refresh_command(config.binary),
+            obj = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    if not events:
+        raise FetchError("Claude CLI output contained no JSON events")
+    return events
+
+
+def run_usage_command(config: ClaudeProfileConfig) -> list[dict[str, Any]]:
+    """Run ``claude -p /usage`` against ``config.config_dir`` (caller holds lock)."""
+    os.makedirs(config.config_dir, mode=0o700, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="claude-cli-home-") as home:
+            try:
+                proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+                    usage_command(config.binary),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=home,
+                    env=cli_env(config.config_dir, home),
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                raise FetchError(
+                    f"Claude CLI could not start ({config.binary!r}): {exc}"
+                ) from exc
+            try:
+                out, _ = proc.communicate(timeout=config.timeout)
+            except subprocess.TimeoutExpired as exc:
+                _stop_group(proc)
+                raise FetchError(
+                    f"Claude CLI usage query timed out after {config.timeout:.0f}s"
+                ) from exc
+    finally:
+        _prune_empty_session_env(config.config_dir)
+
+    raw = out.decode("utf-8", "replace")
+    if not raw.strip():
+        raise FetchError(f"Claude CLI exited {proc.returncode} with no output")
+    return parse_stream_events(raw)
+
+
+def check_auth_status(config: ClaudeProfileConfig) -> bool | None:
+    """Return whether ``config.config_dir`` is signed in via ``claude auth status --json``."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="claude-cli-home-") as home:
+            result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                auth_status_command(config.binary),
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
+                text=True,
                 cwd=home,
                 env=cli_env(config.config_dir, home),
-                start_new_session=True,
+                timeout=min(config.timeout, 15.0),
                 close_fds=True,
             )
-        except OSError as exc:
-            raise FetchError(
-                f"Claude CLI could not start ({config.binary!r}): {exc}"
-            ) from exc
-        try:
-            out, _ = proc.communicate(timeout=config.timeout)
-        except subprocess.TimeoutExpired as exc:
-            _stop_group(proc)
-            raise FetchError(
-                f"Claude CLI refresh trigger timed out after {config.timeout:.0f}s"
-            ) from exc
+    except (OSError, subprocess.SubprocessError):
+        return None
     try:
-        payload = json.loads(out.decode("utf-8", "replace"))
+        payload = json.loads(result.stdout)
     except ValueError:
-        payload = None
-    if not isinstance(payload, dict) or payload.get("type") != "result":
-        raise FetchError(
-            f"Claude CLI refresh trigger exited {proc.returncode} without a JSON result"
-        )
-    if payload.get("num_turns") != 0:
-        # Something in the profile turned `/usage` into a model prompt. That
-        # costs quota on every refresh, so refuse loudly rather than continue.
-        raise FetchError(
-            "Claude CLI refresh trigger ran a model turn instead of the local "
-            "/usage command; check the profile's settings"
-        )
-    if payload.get("is_error"):
-        text = str(payload.get("result", "")).lower()
+        return None
+    logged_in = payload.get("loggedIn") if isinstance(payload, dict) else None
+    return logged_in if isinstance(logged_in, bool) else None
+
+
+def _to_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.replace(tzinfo=None)
+
+
+def _parse_reset(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _to_naive_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def _parse_percent(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value:  # NaN
+        return None
+    return float(value)
+
+
+def parse_usage(
+    events: list[dict[str, Any]],
+    provider: Provider = Provider.CLAUDE,
+) -> Reading:
+    """Build a Reading from the ``claude -p /usage`` stream-json events."""
+    result_event = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    if result_event is None:
+        raise FetchError("Claude CLI stream contained no result event")
+
+    if result_event.get("is_error") is True:
+        text = str(result_event.get("result") or result_event.get("subtype") or "").lower()
         if any(hint in text for hint in _AUTH_HINTS):
             raise FetchAuthError("Claude CLI reports its login is no longer valid")
-        raise FetchError("Claude CLI refresh trigger reported an error")
-    return payload
+        raise FetchError("Claude CLI reported an error")
+
+    turns = result_event.get("num_turns")
+    if isinstance(turns, int) and not isinstance(turns, bool) and turns != 0:
+        raise FetchError(
+            f"Claude CLI answered /usage with {turns} model turn(s) instead "
+            "of the local slash command; refusing the result"
+        )
+
+    if result_event.get("local_command") != "usage":
+        raise FetchError("Claude CLI result is not a /usage answer")
+
+    report = next(
+        (e["usage_report"] for e in events if isinstance(e.get("usage_report"), dict)),
+        None,
+    )
+    rate_limits = report.get("rate_limits") if isinstance(report, dict) else None
+    limits = rate_limits.get("limits") if isinstance(rate_limits, dict) else None
+
+    if not isinstance(limits, list):
+        raise MissingRateLimitsError("Claude CLI /usage omitted rate_limits")
+
+    session_percent: float | None = None
+    session_resets_at: datetime | None = None
+    weekly_percent: float | None = None
+    weekly_resets_at: datetime | None = None
+    scoped_limits: list[ScopedLimit] = []
+    saw_known_limit = False
+
+    for item in limits:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        percent = _parse_percent(item.get("percent"))
+        resets_at = _parse_reset(item.get("resets_at"))
+        if kind == "session":
+            saw_known_limit = True
+            session_percent = percent
+            session_resets_at = resets_at
+        elif kind == "weekly_all":
+            saw_known_limit = True
+            weekly_percent = percent
+            weekly_resets_at = resets_at
+        elif kind == "weekly_scoped":
+            scope = item.get("scope")
+            model = scope.get("model") if isinstance(scope, dict) else None
+            name = model.get("display_name") if isinstance(model, dict) else None
+            if isinstance(name, str) and name:
+                saw_known_limit = True
+                scoped_limits.append(
+                    ScopedLimit(
+                        name=name,
+                        percent=percent,
+                        resets_at=resets_at,
+                        is_active=bool(item.get("is_active")),
+                    )
+                )
+
+    if not saw_known_limit:
+        raise FetchError("Claude CLI /usage result contained no recognised quota windows")
+
+    return Reading(
+        provider=provider,
+        status=ReadingStatus.CURRENT,
+        session_percent=session_percent,
+        session_resets_at=session_resets_at,
+        weekly_percent=weekly_percent,
+        weekly_resets_at=weekly_resets_at,
+        fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        stale=False,
+        scoped_limits=scoped_limits or None,
+    )
 
 
 def fetch_claude_profile_usage(
     config: ClaudeProfileConfig, provider: Provider = Provider.CLAUDE
 ) -> Reading:
-    """Read one account's usage with the CLI-owned credential.
-
-    Holds the profile lock throughout, so neither an enrolment swap nor a
-    concurrent fetch (``POST /refresh`` vs the poll loop) can interleave with
-    a refresh.
-
-    Failure classes matter here, because an auth failure backs the tile off to
-    the cap behind a "login required" prompt: only a *clean* trigger run that
-    leaves the token expired, or the CLI itself reporting an auth problem, is
-    an auth failure. A trigger that times out or misbehaves is transient, and
-    a token that has not actually expired yet is still used.
-    """
+    """Read one account's usage via the official ``claude`` CLI (Plan 011)."""
     with home_lock(config.config_dir):
         recover_interrupted_swap(config.config_dir)
-        credential = read_credential(config.config_dir)
-        if _near_expiry(credential):
-            try:
-                run_refresh_trigger(config)
-            except FetchAuthError:
-                raise
-            except FetchError as exc:
-                if _expired(credential):
-                    raise
-                logger.warning(
-                    "Claude CLI refresh trigger failed for %s (%s); the access "
-                    "token has not expired yet, so it is still used",
-                    provider.value,
-                    exc,
-                )
-            else:
-                refreshed = read_credential(config.config_dir)
-                if refreshed.access_token != credential.access_token:
-                    logger.info("Claude CLI refreshed the %s credential", provider.value)
-                elif _expired(refreshed):
-                    raise FetchAuthError(
-                        "Claude access token expired and the CLI did not refresh "
-                        "it; re-enrol from the /login pane"
-                    )
-                credential = refreshed
+        events = run_usage_command(config)
+        dump_json("claude_raw.json", events)
         try:
-            return fetch_claude_usage(credential.access_token, provider)
-        except FetchAuthError as rejected:
-            # Rejected before its recorded expiry (clock skew, early
-            # revocation). Give the CLI one chance; it owns the refresh.
-            try:
-                run_refresh_trigger(config)
-            except FetchAuthError:
-                raise
-            except FetchError as exc:
-                # Unknown whether a re-login is needed: back off as transient
-                # rather than parking the tile behind "login required".
+            return parse_usage(events, provider=provider)
+        except MissingRateLimitsError:
+            logged_in = check_auth_status(config)
+            if logged_in is False:
+                raise FetchAuthError("Claude CLI is signed out") from None
+            if logged_in is True:
                 raise FetchError(
-                    f"Claude rejected the access token and the CLI refresh "
-                    f"trigger failed: {exc}"
-                ) from rejected
-            retried = read_credential(config.config_dir)
-            if retried.access_token == credential.access_token:
-                raise
-            logger.info(
-                "Claude CLI refreshed the %s credential after a rejection",
-                provider.value,
-            )
-            return fetch_claude_usage(retried.access_token, provider)
+                    "Claude CLI is signed in, but /usage omitted rate_limits (transient error)"
+                ) from None
+            raise FetchError(
+                "Claude CLI /usage omitted rate_limits and auth status could not be confirmed"
+            ) from None

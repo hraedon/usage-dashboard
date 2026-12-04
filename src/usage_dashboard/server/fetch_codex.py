@@ -6,7 +6,7 @@ a pure adapter over ``account/rateLimits/read``. It holds **no** OpenAI client
 id, token endpoint, ``codex_cli_rs`` originator or direct HTTP call — see
 ``codex_app_server.py`` for the transport.
 
-Response shape (captured live from codex-cli 0.155.1, not from docs)::
+Response shape (captured live from codex-cli 0.155.1, re-verified on 0.169.0, not from docs)::
 
     {"rateLimits":            {"limitId": "codex", "primary": {...}, ...},
      "rateLimitsByLimitId":   {"codex":                {"primary": {...}, ...},

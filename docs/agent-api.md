@@ -20,7 +20,8 @@ shared read-only credential, not per-agent identity or account-level grants.
 ## Request
 
 - `account`: optional exact configured account ID (`claude`, `claude_work`,
-  `codex`, `zai`, `ollama`, `opencode`, `umans`). Omit for all configured accounts.
+  `codex`, `antigravity`, `zai`, `ollama`, `opencode`, `umans`). Omit for all
+  configured accounts.
   `claude` and `claude_work` remain separate. Umans is a metered wallet, with no
   quota windows: its assessment is `unknown` with `no_reported_limits` when
   fresh. The display's formatted balance is not parsed or exposed by this API,
