@@ -49,8 +49,8 @@ _MAX_SLEEP_SECONDS = 1800.0
 # to refresh when one is rejected — only a human re-login helps — so an auth
 # failure parks the provider at the failure cap with an actionable detail line
 # instead of retrying on the normal backoff curve. The message differs per
-# provider because the causes differ: Ollama can only be an expired cookie,
-# while OpenCode Go serves the same sign-in redirect for an expired cookie
+# provider because the causes differ: Ollama can only be a revoked API key
+# (Plan 012), while OpenCode Go serves the same sign-in redirect for an expired cookie
 # *and* a wrong workspace id. Codex joined this set in Plan 005 — the App
 # Server owns its tokens, so the dashboard has no refresh path at all.
 _REAUTH_DETAIL: dict[Provider, str] = {
@@ -58,7 +58,7 @@ _REAUTH_DETAIL: dict[Provider, str] = {
     # and its refresh, so a rejection the CLI could not fix needs a re-login.
     Provider.CLAUDE: "login required — sign in on /login",
     Provider.CLAUDE_WORK: "login required — sign in on /login",
-    Provider.OLLAMA: "cookie expired — re-login",
+    Provider.OLLAMA: "API key rejected — update ollama-api-key",
     Provider.OPENCODE: "cookie expired or bad workspace — re-login",
     Provider.CODEX: "login required — run `usage-dashboard login codex`",
     # Plan 007: the official `agy` CLI owns the Google login, so (like Codex)
@@ -91,7 +91,7 @@ class FetchScheduler:
         zai_key: str | None = None,
         zai_tokens_warn: int | None = None,
         zai_tokens_crit: int | None = None,
-        ollama_cookie: str | None = None,
+        ollama_api_key: str | None = None,
         opencode_workspace_id: str | None = None,
         opencode_cookie: str | None = None,
         codex_client: CodexAppServerClient | None = None,
@@ -123,7 +123,8 @@ class FetchScheduler:
             )
             if value is not None
         }
-        self._ollama_cookie = ollama_cookie
+        # Plan 012: an Ollama API key for the documented /api/balance endpoint.
+        self._ollama_api_key = ollama_api_key
         # OpenCode Go needs both halves; either alone can't fetch, so the
         # provider stays unconfigured (and absent from the API) unless both are
         # set — the same "never fabricate an offline tile" rule as WI-003.
@@ -224,13 +225,12 @@ class FetchScheduler:
         the last one even when nothing changed. Exact comparison called that
         "changed" on every poll, pinning the provider to the floor forever.
 
-        A provider whose countdown is only known at coarse resolution (Ollama
-        scrapes rounded text like "Resets in 5 hours"; OpenCode's markup
-        fallback does the same at the units it displays) carries that
-        resolution in ``session_reset_granularity`` /
-        ``weekly_reset_granularity`` and compares with a tolerance of one unit.
-        That unit sits between
-        the poll-gap drift (≤ the widest idle rung, well under an hour) and a
+        A provider whose countdown is only known at coarse resolution
+        (OpenCode's markup fallback scrapes rounded text like "Resets in 5
+        hours"; Ollama did the same before Plan 012) carries that resolution
+        in ``session_reset_granularity`` / ``weekly_reset_granularity`` and
+        compares with a tolerance of one unit. That unit sits between the
+        poll-gap drift (≤ the widest idle rung, well under an hour) and a
         real window rollover (≥ 5 h), so drift reads as "unchanged" while a
         genuine rollover still snaps back to the floor. A single global epsilon
         cannot do this: the weekly sawtooth (≤ 1 day) exceeds the session
@@ -383,9 +383,9 @@ class FetchScheduler:
             tasks.append(
                 (Provider.ZAI, partial(fetch_zai_usage, self._zai_key, **self._zai_overrides))
             )
-        if self._ollama_cookie is not None:
+        if self._ollama_api_key is not None:
             tasks.append(
-                (Provider.OLLAMA, partial(fetch_ollama_usage, self._ollama_cookie))
+                (Provider.OLLAMA, partial(fetch_ollama_usage, self._ollama_api_key))
             )
         if self._codex_client is not None:
             # Configured because the operator enabled app-server mode. A
@@ -435,7 +435,7 @@ class FetchScheduler:
         allowed = {
             "claude_profile",
             "claude_work_profile",
-            "ollama_cookie",
+            "ollama_api_key",
             "opencode_workspace_id",
             "opencode_cookie",
         }

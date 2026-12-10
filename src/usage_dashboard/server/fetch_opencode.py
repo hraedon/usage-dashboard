@@ -1,7 +1,7 @@
 """Fetch OpenCode Go (opencode.ai) workspace usage.
 
-Same shape as the Ollama fetcher: there is no usage API, so the workspace
-dashboard page is scraped with a browser session cookie pasted into a secret.
+There is no usage API, so the workspace dashboard page is scraped with a
+browser session cookie (pasted into the /login pane, or seeded from a Secret).
 Two credentials are needed — the workspace id (``wrk_…``, stable) and the
 ``auth`` cookie (opaque, rotates on re-login).
 

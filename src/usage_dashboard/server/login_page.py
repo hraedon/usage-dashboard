@@ -166,21 +166,12 @@ code { font-family: var(--mono); color: var(--text); }
 
   <div class="card">
     <h2>Ollama</h2>
-    <p>Cookie-based: sign in to ollama.com in your own browser
-    (<code>ollama.com/settings</code>), then paste the resulting session
-    cookie header below. It is verified against the live usage page before
-    anything is stored.</p>
-    <details><summary>How to capture the cookie</summary>
-      <ol>
-        <li>Sign in at ollama.com in this browser.</li>
-        <li>Devtools → Application/Storage → Cookies → copy the
-        <code>session</code>-scoped values, or copy the whole <code>Cookie:</code>
-        request header from the Network tab for <code>ollama.com/settings</code>.</li>
-        <li>The CLI route (<code>usage-dashboard login ollama</code>, Playwright)
-        still works from any machine with a display.</li>
-      </ol>
-    </details>
-    <textarea id="ollama-cookie" placeholder="name=value; name2=value2 …"></textarea>
+    <p>API key: create one at <code>ollama.com/settings/keys</code> and paste
+    it below. It is checked against the live <code>/api/balance</code>
+    endpoint before anything is stored. Normally the key comes from the
+    <code>ollama-api-key</code> Secret; a key stored here wins until that
+    Secret changes.</p>
+    <input type="password" id="ollama-key" placeholder="Ollama API key" style="width:100%">
     <div class="row" style="margin-top:8px">
       <button id="ollamabtn" class="primary">Verify &amp; store</button>
     </div>
@@ -196,7 +187,7 @@ code { font-family: var(--mono); color: var(--text); }
       <label class="fl">workspace id</label>
       <input type="text" id="opencode-workspace" placeholder="wrk_…" style="flex:1">
     </div>
-    <textarea id="opencode-cookie" placeholder="auth cookie value"
+    <textarea id="opencode-cookie" placeholder="auth cookie value (or the whole Cookie: header)"
       style="margin-top:8px"></textarea>
     <div class="row" style="margin-top:8px">
       <button id="opencodebtn" class="primary">Verify &amp; store</button>
@@ -355,9 +346,9 @@ $("jobinput").addEventListener("keydown", (ev) => {
 });
 $("ollamabtn").onclick = async () => {
   try { await api("/internal/v1/login/credential",
-      { provider: "ollama", credential: $("ollama-cookie").value });
+      { provider: "ollama", credential: $("ollama-key").value });
     setMsg("ollama-msg", "Verified & stored; fetcher picks it up on the next poll.", true);
-    $("ollama-cookie").value = ""; }
+    $("ollama-key").value = ""; }
   catch (e) { setMsg("ollama-msg", e.message || String(e)); }
 };
 $("opencodebtn").onclick = async () => {

@@ -16,6 +16,7 @@ Key modules:
   access operator endpoints. `usage-dashboard capacity` is the thin JSON client.
 - `src/usage_dashboard/shared/models.py` — Normalized reading schema (Provider enum, Reading dataclass)
 - `src/usage_dashboard/server/` — Fetchers (Claude, z.ai, Ollama, Codex, OpenCode Go, Antigravity), SQLite DB, API, scheduler
+- `src/usage_dashboard/server/fetch_ollama.py` — Ollama via the documented `GET https://ollama.com/api/balance` with an API key as Bearer (Plan 012). Legacy plans return `included.session`/`weekly` (`remaining_percent`, exact `resets_at`); current plans return a monthly dollar allowance, shown as a "Monthly" scoped bar. Redirects are not followed (the key must never ride a redirect). No cookie, no scrape
 - `src/usage_dashboard/server/codex_app_server.py` — client for the official `codex app-server` (JSONL over stdio). **Protocol facts in its docstring were verified against a real binary, not docs** — keep it that way. **One long-lived child** (`persistent=True`) — not one per fetch. Latency would allow per-fetch (~0.7s vs a 300s poll), but each *start* leaks ~29 kB of uncheckpointed SQLite WAL plus a `.tmp/git-*` dir into `CODEX_HOME`: ~8.3 MB/day, which fills the 1 GiB PVC — and the readings DB with it — in ~4 months. Growth is per-start, not per-request. Resident cost is ~92 MB RSS in production (plugins disabled). Plugins are disabled in the default args because an authenticated App Server otherwise downloads ~50 MB of plugin catalog and Office templates this client can never reach (55.9 MB → 3.1 MB). Never bound a read with `select()` here: the child writes notifications and responses together, and `select()` cannot see lines already in Python's buffer
 - `src/usage_dashboard/server/fetch_antigravity.py` — Google Antigravity via the official `agy` CLI (Plan 007): a **per-fetch** subprocess running the documented zero-turn `agy -p /usage --output-format json`. Facts in its docstring were **verified against agy 1.4.12, not docs**. Load-bearing flags: `--log-file /dev/null` (otherwise a new ~34 kB log per run, never pruned per run: ~10 MB/day; a fixed path *appends*), `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` is silently ignored), `--disable-slash-commands=false` plus a `num_turns == 0` check (a saved setting can turn `/usage` into a model prompt). The child gets a minimal env allowlist, never the pod's secrets. Signed out, the CLI blocks 60 s on a paste prompt, so the fetch kills it on the prompt and reports an auth failure. Untouched buckets report a sliding "now + window" reset, which is dropped so the idle ladder can widen
 - `src/usage_dashboard/server/claude_profile.py` — Claude quota via the official `claude` CLI (Plans 009 & 011). Each account has a persistent `CLAUDE_CONFIG_DIR` (`/data/claude-personal`, `/data/claude-work`); per poll it runs zero-turn `claude -p /usage --output-format stream-json --verbose --no-session-persistence --setting-sources "" --strict-mcp-config --tools ""` and parses `usage_report.rate_limits.limits[]` directly (no `.credentials.json` parsing, no `GET /api/oauth/usage`). Facts in its docstring were **verified against Claude Code 2.1.322, not docs**: throwaway `HOME` per run, empty `session-env/<uuid>/` dirs pruned under the profile lock, `num_turns == 0` enforced, `--bare` disables OAuth, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` suppresses `rate_limits`, and missing `rate_limits` is disambiguated via `claude auth status --json` (~0.2 s) so `loggedIn: false` raises `FetchAuthError` while `loggedIn: true` uses normal transient backoff
@@ -56,8 +57,9 @@ are all pinned into the image):
   `.credentials.json` or calls `/api/oauth/usage`. Never copy a desktop Claude
   credential in.
 
-`/data/tokens.json` holds only scraped cookies and the OpenCode workspace id
-(any leftover pre-009 Claude entry is pruned once a profile exists). The token
+`/data/tokens.json` holds only the OpenCode cookie and workspace id and the
+Ollama API key (`ollama_api`). Leftovers are pruned at startup: a pre-009
+Claude entry once its profile exists, and the pre-012 `ollama` cookie. The token
 store takes an advisory file lock and fails closed on corrupt content.
 
 ## Browser enrolment pane (Plan 006)
@@ -68,8 +70,9 @@ credentials, so it is deliberately not under the externally-routed `/api`.
 Claude runs the CLI on a PTY and streams the transcript (token-shaped output
 redacted); Codex surfaces the device-code URL/code and pauses the runtime App
 Server for the ceremony (`scheduler.pause_codex`/`resume_codex` — one
-CODEX_HOME owner, always); ollama/opencode verify-then-store a pasted session
-cookie (plus the OpenCode `wrk_…` workspace id, now store-side metadata).
+CODEX_HOME owner, always); ollama verifies-then-stores a pasted API key and
+opencode a pasted session cookie (normalised from a bare value, `auth=…` or a
+whole `Cookie:` header; plus the `wrk_…` workspace id, store-side metadata).
 After any successful enrolment the scheduler adopts the new credential
 in-memory (`update_credentials`) and fetches — no rollout restart needed.
 `kubectl exec` remains the fallback path.

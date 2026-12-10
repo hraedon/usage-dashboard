@@ -33,9 +33,11 @@ for the planned pieces):
   muted second set of bars. *(No spec/plan entry.)*
 - **Dedicated Claude OAuth login** replacing the `~/.claude/.credentials.json`
   assumption — see `plans/001`. Resolves the §14 token-longevity assumption.
-- **Cookie-based Ollama auth** (human-in-the-loop Playwright CLI), not
-  email/password — resolves the §13 open question; §6/§14 still say
-  email/password.
+- **Ollama via its documented `/api/balance` endpoint** with an API key
+  (Plan 012, 2026-12), not email/password and no longer a scraped browser
+  cookie (the 2026-06 → 2026-12 approach) — resolves the §13 open question;
+  §6/§14 still say email/password. FR-03/AC-03 hold for legacy session+weekly
+  plans; a monthly-allowance plan reports one "Monthly" window instead.
 - **Primary display is a Pi 4B + Touch Display 2** (720×1280, pygame under a
   minimal X server), not the Pi Zero / ST7789 240×320 of §9/§14 (now the legacy
   PNG client). Adds per-model breakdown, local-timezone display, and
@@ -45,7 +47,7 @@ for the planned pieces):
 - **OpenCode Go** as a 6th provider — scraped from `opencode.ai/workspace/<wrk_…>/go`
   with the operator's `auth` browser cookie (no first-party usage API exists). Three
   windows: rolling (~5h) → `session`, weekly → `weekly`, monthly → a `ScopedLimit`
-  extra bar. Same fragile-but-sanctioned cookie-scrape class as Ollama; the path was
+  extra bar. Same fragile-but-sanctioned cookie-scrape class Ollama was in before Plan 012; the path was
   explicitly chosen (WI-023) because the reading feeds switchboard's `TruthSource`
   consumption of `/readings` (Plan 003) and the Go plan's dollar-quota bars are
   exposed only via the web dashboard. Rendered on `/dashboard` only — deliberately

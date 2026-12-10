@@ -85,8 +85,7 @@ Status values: `current` | `stale` | `offline`
 bars (z.ai's weekly-window token total, e.g. `week req 2,273  tok 284.0M`) or
 as the whole tile body for quota-less providers.
 
-`models` is an optional per-model breakdown (Ollama's weekly segments, z.ai's
-tool calls), sorted by share — the clients show the top two on the tile title
+`models` is an optional per-model breakdown (z.ai's tool calls), sorted by share — the clients show the top two on the tile title
 and the top several in the detail view.
 
 `throttle` is a severity signal reserved for quota-less providers: `none`,
@@ -170,7 +169,7 @@ env, the live deployment silently lacked it) is the failure class it exists for.
 | `agent-api-key` | No | Distinct read-only token for `/api/v1/agent/capacity` (Plan 008); must differ from `api-key` |
 | `display-api-key` | No | Distinct read-only token for the readings route only (Plan 010, the Pi cellular worker); must differ from `api-key` and `agent-api-key` |
 | `zai-api-key` | No | z.ai API key |
-| `ollama-cookie` | No | ollama.com browser session cookie (`name=value`; see below) |
+| `ollama-api-key` | No | Ollama API key from ollama.com/settings/keys (Plan 012; see below) |
 | `opencode-workspace-id` | No | OpenCode Go workspace id (`wrk_…`; see below) |
 | `opencode-cookie` | No | opencode.ai `auth` browser cookie (bare value, no `auth=` prefix) |
 | `umans-api-key` | No | Umans wallet API key (Plan 004) |
@@ -179,20 +178,19 @@ Plan 005 Phase C (2026-11-07) removed the deprecated `claude-*`/`codex-*` seed
 keys and the unused `ollama-email`/`ollama-password` placeholders: provider
 credentials live in the token store on the PVC (authoritative, written by
 `usage-dashboard login …` or the /login pane), and this Secret now carries only
-API tokens and browser cookies.
+API tokens and the OpenCode browser cookie.
 
-ollama.com has no usage API and no plain-HTTP login — it authenticates via
-WorkOS AuthKit (a JS-driven form plus an anti-bot device-fingerprint signal),
-so there is nothing to POST credentials to. The fetcher instead scrapes
-`ollama.com/settings` with a browser session cookie — the same approach as
-[CodexBar](https://github.com/steipete/CodexBar) and
-[ollama-usage](https://git.sr.ht/~hrbrmstr/ollama-usage). The easy way to
-obtain that cookie is `usage-dashboard login ollama` (see below); the manual
-fallback is browser devtools (Application → Cookies → ollama.com), copying the
-session cookie and storing it as `name=value`. When the cookie expires the tile
-goes stale/offline and the log says so; mint a fresh one.
+Ollama is read from its documented usage endpoint,
+`GET https://ollama.com/api/balance`, with an API key as Bearer (Plan 012). Make
+a key at ollama.com/settings/keys and put it in `ollama-api-key` (or paste it
+into the /login pane, which verifies it first). Plans with session and weekly
+limits fill the two bars with exact reset times; plans with a monthly dollar
+allowance show one "Monthly" bar plus the dollars left. A rejected key parks the
+tile with "API key rejected". Until 2026-12 the tile scraped
+`ollama.com/settings` with a WorkOS browser cookie that expired and could not be
+re-minted outside a real browser; that path is gone.
 
-OpenCode Go is the same shape: no usage API, so the fetcher scrapes
+OpenCode Go has no usage API, so the fetcher scrapes
 `opencode.ai/workspace/<wrk_…>/go` with the `auth` browser cookie. It needs
 **both** halves — the workspace id and the cookie — and stays hidden unless both
 are set. Get them with `usage-dashboard login opencode` (see below).
@@ -396,31 +394,9 @@ Both halves are reversible for one soak period:
 
 Delete the deprecated Secret keys only after the soak.
 
-### Ollama login
-
-`login ollama` opens a real browser, lets you sign in to ollama.com by hand
-(handling any WorkOS prompt), then extracts the session cookie and prints it
-ready for the Secret. It needs the optional browser dependency:
-
-```bash
-pip install 'usage-dashboard[login]'
-playwright install chromium
-usage-dashboard login ollama
-```
-
-A browser window opens on `ollama.com`. Sign in, then press Enter at the
-prompt; the command captures the `ollama.com` cookies, verifies they parse the
-usage page, and prints an `ollama-cookie: "..."` line to load into the Secret.
-
-Because of WorkOS's anti-bot signal, this is a **local, human-in-the-loop**
-flow (run it on a machine with a display) rather than an unattended server-side
-refresh — the cookie still expires, so re-run it when the Ollama tile goes
-offline. `--headless` exists but rarely clears the anti-bot check.
-
 ### OpenCode Go login
 
-`login opencode` is the same human-in-the-loop browser flow, capturing two
-values instead of one:
+`login opencode` is a human-in-the-loop browser flow that captures two values:
 
 ```bash
 pip install 'usage-dashboard[login]'
@@ -431,8 +407,9 @@ usage-dashboard login opencode
 A browser opens on `opencode.ai`. Sign in, then **navigate to your workspace's
 Go page** (`opencode.ai/workspace/<wrk_…>/go`) so the workspace id can be read
 out of the URL, and press Enter. The command captures the `auth` cookie, reads
-the `wrk_…` id, verifies the pair against the live page, and prints both lines
-ready for the Secret. Do not sign out afterwards — that kills the cookie you
+the `wrk_…` id, verifies the pair against the live page, and prints both for
+the /login pane's OpenCode Go card (which stores them; no Secret edit or
+rollout needed). Do not sign out afterwards — that kills the cookie you
 just captured.
 
 Only providers with configured credentials are fetched.

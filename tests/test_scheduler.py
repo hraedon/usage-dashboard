@@ -214,10 +214,10 @@ class TestFetchSchedulerNoProviders:
         tasks = scheduler._get_fetch_tasks()
         assert not any(p is Provider.OLLAMA for p, _ in tasks)
 
-    def test_ollama_registered_with_cookie(self, tmp_path):
+    def test_ollama_registered_with_api_key(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
-        scheduler = FetchScheduler(db, ollama_cookie="session=abc")
+        scheduler = FetchScheduler(db, ollama_api_key="key")
         tasks = scheduler._get_fetch_tasks()
         assert any(p is Provider.OLLAMA for p, _ in tasks)
 
@@ -649,7 +649,7 @@ class TestConfiguredProviders:
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
         scheduler = FetchScheduler(
-            db, claude_profile=_CLAUDE, ollama_cookie="cookie"
+            db, claude_profile=_CLAUDE, ollama_api_key="key"
         )
         assert scheduler.configured_providers() == [
             Provider.CLAUDE,
@@ -670,7 +670,7 @@ class TestConfiguredProviders:
             claude_profile=_CLAUDE,
             claude_work_profile=_CLAUDE_WORK,
             zai_key="z",
-            ollama_cookie="o",
+            ollama_api_key="k",
             codex_client=MagicMock(),
             opencode_workspace_id="wrk_X",
             opencode_cookie="oc",
@@ -876,7 +876,7 @@ class TestCoarseCountdownGranularity:
     def _scheduler(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
-        return db, FetchScheduler(db, ollama_cookie="cookie")
+        return db, FetchScheduler(db, ollama_api_key="key")
 
     def test_unchanged_coarse_countdown_climbs_the_idle_ladder(self, tmp_path):
         # Pre-fix this was [300, 300, 300, 300] — pinned to the floor forever.
@@ -958,13 +958,13 @@ class TestOllamaAuthFailureSignal:
     def test_auth_failure_stores_offline_with_relogin_detail(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
-        scheduler = FetchScheduler(db, ollama_cookie="cookie")
+        scheduler = FetchScheduler(db, ollama_api_key="key")
         fetch_fn = MagicMock(side_effect=FetchAuthError("HTTP 401"))
         scheduler._fetch_one(Provider.OLLAMA, fetch_fn)
         reading = db.get_latest_readings()[Provider.OLLAMA]
         assert reading.status is ReadingStatus.OFFLINE
         assert reading.detail is not None
-        assert "re-login" in reading.detail
+        assert "API key rejected" in reading.detail
 
     def test_non_auth_failure_still_walks_stale_ladder(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
@@ -973,7 +973,7 @@ class TestOllamaAuthFailureSignal:
             provider=Provider.OLLAMA, status=ReadingStatus.CURRENT, stale=False,
         )
         db.store_reading(original)
-        scheduler = FetchScheduler(db, ollama_cookie="cookie")
+        scheduler = FetchScheduler(db, ollama_api_key="key")
         fetch_fn = MagicMock(side_effect=FetchError("timeout"))
         scheduler._fetch_one(Provider.OLLAMA, fetch_fn)
         reading = db.get_latest_readings()[Provider.OLLAMA]
@@ -984,7 +984,7 @@ class TestOllamaAuthFailureSignal:
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
         scheduler = FetchScheduler(
-            db, ollama_cookie="cookie", interval_seconds=300, failure_cap_seconds=3600
+            db, ollama_api_key="key", interval_seconds=300, failure_cap_seconds=3600
         )
         fetch_fn = MagicMock(side_effect=FetchAuthError("HTTP 401"))
         scheduler._fetch_one(Provider.OLLAMA, fetch_fn)
@@ -995,7 +995,7 @@ class TestOllamaAuthFailureSignal:
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
         scheduler = FetchScheduler(
-            db, ollama_cookie="cookie", interval_seconds=300, failure_cap_seconds=3600
+            db, ollama_api_key="key", interval_seconds=300, failure_cap_seconds=3600
         )
         fetch_fn = MagicMock(side_effect=FetchAuthError("HTTP 401"))
         scheduler._fetch_one(Provider.OLLAMA, fetch_fn)
@@ -1004,7 +1004,7 @@ class TestOllamaAuthFailureSignal:
         assert _interval(scheduler, Provider.OLLAMA) == 3600
         reading = db.get_latest_readings()[Provider.OLLAMA]
         assert reading.status is ReadingStatus.OFFLINE
-        assert "re-login" in reading.detail
+        assert "API key rejected" in reading.detail
 
     def test_auth_failure_overwrites_prior_current_reading(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
@@ -1014,19 +1014,19 @@ class TestOllamaAuthFailureSignal:
             session_percent=42.0,
         )
         db.store_reading(original)
-        scheduler = FetchScheduler(db, ollama_cookie="cookie")
+        scheduler = FetchScheduler(db, ollama_api_key="key")
         fetch_fn = MagicMock(side_effect=FetchAuthError("HTTP 401"))
         scheduler._fetch_one(Provider.OLLAMA, fetch_fn)
         reading = db.get_latest_readings()[Provider.OLLAMA]
         assert reading.status is ReadingStatus.OFFLINE
-        assert "re-login" in (reading.detail or "")
+        assert "API key rejected" in (reading.detail or "")
         assert reading.session_percent is None
 
     def test_recovery_after_auth_failure_resets_state(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
         scheduler = FetchScheduler(
-            db, ollama_cookie="cookie", interval_seconds=300, failure_cap_seconds=3600
+            db, ollama_api_key="key", interval_seconds=300, failure_cap_seconds=3600
         )
         scheduler._fetch_one(Provider.OLLAMA, MagicMock(side_effect=FetchAuthError("401")))
         assert db.get_consecutive_failures(Provider.OLLAMA) == 1
@@ -1039,9 +1039,9 @@ class TestOllamaAuthFailureSignal:
     def test_non_auth_failure_after_auth_failure_clears_relogin_detail(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
-        scheduler = FetchScheduler(db, ollama_cookie="cookie", offline_threshold=99)
+        scheduler = FetchScheduler(db, ollama_api_key="key", offline_threshold=99)
         scheduler._fetch_one(Provider.OLLAMA, MagicMock(side_effect=FetchAuthError("401")))
-        assert "re-login" in (db.get_latest_readings()[Provider.OLLAMA].detail or "")
+        assert "API key rejected" in (db.get_latest_readings()[Provider.OLLAMA].detail or "")
         scheduler._fetch_one(Provider.OLLAMA, MagicMock(side_effect=FetchError("timeout")))
         reading = db.get_latest_readings()[Provider.OLLAMA]
         assert reading.status is ReadingStatus.STALE
