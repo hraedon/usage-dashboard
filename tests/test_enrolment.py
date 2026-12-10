@@ -217,16 +217,50 @@ class TestCodexJob:
 
 
 class TestCredentialPaste:
-    def test_ollama_verifies_then_stores(self, store: TokenStore, monkeypatch):
+    def test_ollama_verifies_then_stores_the_api_key(self, store: TokenStore, monkeypatch):
         seen: list[str] = []
         monkeypatch.setattr(enrolment_mod, "fetch_ollama_usage", lambda c: seen.append(c))
         events: list[str] = []
         service = EnrolmentService(store, on_success=events.append)
-        result = service.submit_credential("ollama", "  session=abc; other=def ")
+        result = service.submit_credential("ollama", "  ollama-key-123 ")
         assert result == {"status": "stored", "provider": "ollama", "verified": True}
-        assert seen == ["session=abc; other=def"]
-        assert store.get_credential("ollama") == "session=abc; other=def"
+        assert seen == ["ollama-key-123"]
+        # Plan 012: stored under its own key, never the legacy cookie slot.
+        assert store.get_credential(enrolment_mod.OLLAMA_STORE_KEY) == "ollama-key-123"
+        assert store.get_credential("ollama") is None
         assert events == ["ollama"]
+
+    @pytest.mark.parametrize(
+        "pasted",
+        ["Bearer ollama-key-123", "Authorization: Bearer ollama-key-123", "bearer  ollama-key-123"],
+    )
+    def test_ollama_strips_a_bearer_prefix(self, store: TokenStore, monkeypatch, pasted):
+        seen: list[str] = []
+        monkeypatch.setattr(enrolment_mod, "fetch_ollama_usage", lambda c: seen.append(c))
+        EnrolmentService(store).submit_credential("ollama", pasted)
+        assert seen == ["ollama-key-123"]
+
+    @pytest.mark.parametrize(
+        "pasted",
+        [
+            "Fe26.2**abc",
+            "auth=Fe26.2**abc",
+            "Cookie: ph=1; auth=Fe26.2**abc; other=x",
+            "  cookie:auth=Fe26.2**abc  ",
+        ],
+    )
+    def test_opencode_cookie_paste_is_normalised(
+        self, store: TokenStore, monkeypatch, pasted
+    ):
+        seen: list[str] = []
+        monkeypatch.setattr(
+            enrolment_mod, "fetch_opencode_usage", lambda w, c: seen.append(c)
+        )
+        EnrolmentService(store).submit_credential(
+            "opencode", pasted, workspace_id="wrk_01HATEST0000000000000000000"
+        )
+        assert seen == ["Fe26.2**abc"]
+        assert store.get_credential("opencode") == "Fe26.2**abc"
 
     def test_opencode_stores_workspace_metadata(self, store: TokenStore, monkeypatch):
         seen: list[tuple[str, str]] = []
@@ -251,8 +285,8 @@ class TestCredentialPaste:
         monkeypatch.setattr(enrolment_mod, "fetch_ollama_usage", reject)
         service = EnrolmentService(store)
         with pytest.raises(EnrolmentError, match="verification failed"):
-            service.submit_credential("ollama", "session=stale")
-        assert store.get_credential("ollama") is None
+            service.submit_credential("ollama", "revoked-key")
+        assert store.get_credential(enrolment_mod.OLLAMA_STORE_KEY) is None
 
     def test_opencode_requires_workspace(self, store: TokenStore):
         service = EnrolmentService(store)
@@ -275,13 +309,13 @@ class TestSchedulerSeams:
             db=db,
             codex_client=client,
             codex_factory=factory,
-            ollama_cookie="old-cookie",
+            ollama_api_key="old-key",
         )
 
     def test_update_credentials_swaps_only_known_attrs(self, tmp_path: Path):
         scheduler = self._scheduler(tmp_path, None, None)
-        scheduler.update_credentials(ollama_cookie="new-cookie")
-        assert scheduler._ollama_cookie == "new-cookie"
+        scheduler.update_credentials(ollama_api_key="new-key")
+        assert scheduler._ollama_api_key == "new-key"
         with pytest.raises(ValueError, match="not a credential attribute"):
             scheduler.update_credentials(interval_seconds=1)
 

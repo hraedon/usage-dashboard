@@ -11,7 +11,7 @@ import pytest
 
 from usage_dashboard.server.codex_app_server import CodexLoginRequired
 from usage_dashboard.server.fetch_codex import fetch_codex_usage, parse_rate_limits
-from usage_dashboard.server.fetch_ollama import _parse_relative_reset, fetch_ollama_usage
+from usage_dashboard.server.fetch_ollama import fetch_ollama_usage, parse_balance
 from usage_dashboard.server.fetch_opencode import (
     _parse_duration_granularity,
     fetch_opencode_usage,
@@ -137,29 +137,34 @@ def _zai_response_data():
     }
 
 
-def _ollama_html(session_pct="72.5", weekly_pct="42.0"):
-    return f"""
-    <html><body>
-    <span>Cloud Usage</span><span>Pro</span>
-    <div><h3>Session usage</h3>
-      <div><div style="width: {session_pct}%"></div></div>
-      <span>{session_pct}% used</span>
-      <span>Resets in <time data-time="2026-06-13T02:00:00Z">2h</time></span>
-    </div>
-    <div><h3>Weekly usage</h3>
-      <div><div style="width: {weekly_pct}%">
-        <button type="button" style="width: 60%; background: #76b900"
-          data-usage-segment data-model="nemotron-3-ultra" data-requests="588"
-          aria-label="nemotron-3-ultra: 588 requests"></button>
-        <button type="button" style="width: 30%; background: #ef4461"
-          data-usage-segment data-model="minimax-m3" data-requests="1841"
-          aria-label="minimax-m3: 1841 requests"></button>
-      </div></div>
-      <span>{weekly_pct}% used</span>
-      <span>Resets in <time data-time="2026-06-17T00:00:00Z">4d</time></span>
-    </div>
-    </body></html>
-    """
+def _ollama_legacy_balance(session_remaining=27.5, weekly_remaining=58.0):
+    return {
+        "included": {
+            "session": {
+                "remaining_percent": session_remaining,
+                "resets_at": "2026-06-13T02:00:00Z",
+            },
+            "weekly": {
+                "remaining_percent": weekly_remaining,
+                "resets_at": "2026-06-17T00:00:00Z",
+            },
+        },
+        "purchased": {"balance_usd": 0},
+    }
+
+
+def _ollama_dollar_balance():
+    return {
+        "included": {
+            "balance_usd": 72.5,
+            "allowance_usd": 100,
+            "period": {
+                "from": "2026-09-15T09:30:00Z",
+                "until": "2026-10-15T09:30:00Z",
+            },
+        },
+        "purchased": {"balance_usd": 25},
+    }
 
 
 class TestFetchClaude:
@@ -652,12 +657,19 @@ class TestFetchZaiWeeklyTokens:
 
 
 class TestFetchOllama:
+    """Plan 012: the documented GET /api/balance with an API key."""
+
+    _NOW = datetime(2026, 6, 12, 22, 0, 0)
+
     @staticmethod
-    def _mock_get(mock_client_cls, text="", status_code=200):
+    def _mock_get(mock_client_cls, payload=None, status_code=200, headers=None):
         response = MagicMock()
-        response.text = text
         response.status_code = status_code
-        response.raise_for_status = MagicMock()
+        response.headers = headers or {}
+        if isinstance(payload, Exception):
+            response.json.side_effect = payload
+        else:
+            response.json.return_value = payload
         mock_client = MagicMock()
         mock_client.get.return_value = response
         mock_client.__enter__ = MagicMock(return_value=mock_client)
@@ -666,175 +678,137 @@ class TestFetchOllama:
         return mock_client
 
     @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_usage_returns_reading(self, mock_client_cls):
-        self._mock_get(mock_client_cls, text=_ollama_html())
+    def test_legacy_plan_maps_remaining_to_used(self, mock_client_cls):
+        self._mock_get(mock_client_cls, _ollama_legacy_balance())
 
-        reading = fetch_ollama_usage("session=abc123")
+        reading = fetch_ollama_usage("ollama-key")
+
         assert reading.provider is Provider.OLLAMA
         assert reading.status is ReadingStatus.CURRENT
         assert reading.session_percent == 72.5
         assert reading.weekly_percent == 42.0
+        # Exact instants: no coarse countdown tolerance any more (WI-026).
         assert reading.session_resets_at == datetime(2026, 6, 13, 2, 0, 0)
         assert reading.weekly_resets_at == datetime(2026, 6, 17, 0, 0, 0)
-        assert reading.stale is False
-        assert reading.models is not None
-        assert len(reading.models) == 2
-        assert reading.models[0].name == "nemotron-3-ultra"
-        assert reading.models[0].share_percent == 60.0
-        assert reading.models[0].requests == 588
-        assert reading.models[1].name == "minimax-m3"
-        assert reading.models[1].share_percent == 30.0
+        assert reading.session_reset_granularity is None
+        assert reading.weekly_reset_granularity is None
+        assert reading.scoped_limits is None
+        assert reading.detail is None  # zero purchased credit stays quiet
 
     @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_weekly_reset_far_after_label(self, mock_client_cls):
-        # On the live page the weekly bar renders a long row of segment <button>s
-        # between "Weekly usage" and its "Resets in …" text (~4.6k chars), and
-        # it's the last section so nothing bounds the block. The reset must still
-        # be parsed — the block is bounded by </section> or the end of the HTML.
-        filler = '<button class="seg"></button>' * 200  # ~5.8k chars
-        html = f"""
-        <html><body><span>Cloud Usage</span><span>Pro</span>
-        <div><h3>Session usage</h3><span>10.0% used</span>
-          <span>Resets in <time data-time="2026-06-21T20:00:00Z">28m</time></span></div>
-        <div><h3>Weekly usage</h3><span>33.1% used</span>
-          {filler}
-          <span>Resets in <time data-time="2026-06-22T00:00:00Z">4h</time></span></div>
-        </body></html>
-        """
-        self._mock_get(mock_client_cls, text=html)
+    def test_sends_bearer_key_to_balance_endpoint_without_redirects(
+        self, mock_client_cls
+    ):
+        client = self._mock_get(mock_client_cls, _ollama_legacy_balance())
 
-        reading = fetch_ollama_usage("session=abc123")
-        assert reading.weekly_percent == 33.1
-        assert reading.weekly_resets_at == datetime(2026, 6, 22, 0, 0, 0)
+        fetch_ollama_usage("ollama-key")
 
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_weekly_block_bounded_by_section_tag(self, mock_client_cls):
-        html = """
-        <html><body><span>Cloud Usage</span><span>Pro</span>
-        <section><div><h3>Session usage</h3><span>10.0% used</span>
-          <span>Resets in <time data-time="2026-06-21T20:00:00Z">28m</time></span></div></section>
-        <section><div><h3>Weekly usage</h3><span>33.1% used</span>
-          <span>Resets in <time data-time="2026-06-22T00:00:00Z">4h</time></span></div>
-          <div>noise after reset that should not be included</div></section>
-        </body></html>
-        """
-        self._mock_get(mock_client_cls, text=html)
-        reading = fetch_ollama_usage("session=abc123")
-        assert reading.weekly_percent == 33.1
-        assert reading.weekly_resets_at == datetime(2026, 6, 22, 0, 0, 0)
+        url = client.get.call_args.args[0]
+        headers = client.get.call_args.kwargs["headers"]
+        assert url == "https://ollama.com/api/balance"
+        assert headers["Authorization"] == "Bearer ollama-key"
+        assert "Cookie" not in headers
+        # The key must never follow a redirect off-host.
+        assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
 
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_parses_relative_reset_text(self, mock_client_cls):
-        # The real settings page renders "Resets in N hours/days" text, not a
-        # data-time attribute (WI-005). Reset times should be computed from it.
-        html = """
-        <html><body><span>Cloud Usage</span><span>Pro</span>
-        <div><h3>Session usage</h3><span>10.0% used</span>
-          <span>Resets in 5 hours</span></div>
-        <div><h3>Weekly usage</h3><span>20.0% used</span>
-          <span>Resets in 2 days</span></div>
-        </body></html>
-        """
-        self._mock_get(mock_client_cls, text=html)
+    def test_legacy_purchased_credit_goes_to_detail(self):
+        payload = _ollama_legacy_balance()
+        payload["purchased"] = {"balance_usd": 12.5}
 
-        before = datetime.now(timezone.utc).replace(tzinfo=None)
-        reading = fetch_ollama_usage("session=abc123")
-        after = datetime.now(timezone.utc).replace(tzinfo=None)
+        reading = parse_balance(payload, self._NOW)
 
-        assert reading.session_percent == 10.0
-        assert reading.weekly_percent == 20.0
-        sess = reading.session_resets_at
-        wk = reading.weekly_resets_at
-        assert sess is not None and wk is not None
-        assert before + timedelta(hours=5) <= sess <= after + timedelta(hours=5)
-        assert before + timedelta(days=2) <= wk <= after + timedelta(days=2)
-        assert reading.session_reset_granularity == 3600
-        assert reading.weekly_reset_granularity == 86400
+        assert reading.detail == "$12.50 purchased credit"
 
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_uses_smallest_displayed_reset_unit(self, mock_client_cls):
-        html = """
-        <html><body><span>Cloud Usage</span><span>Pro</span>
-        <div><h3>Session usage</h3><span>10.0% used</span>
-          <span>Resets in 1 day 3 hours</span></div>
-        <div><h3>Weekly usage</h3><span>20.0% used</span>
-          <span>Resets in 2 days 4 hours 30 minutes</span></div>
-        </body></html>
-        """
-        self._mock_get(mock_client_cls, text=html)
+    def test_legacy_session_only_still_reads(self):
+        payload = _ollama_legacy_balance()
+        del payload["included"]["weekly"]
 
-        reading = fetch_ollama_usage("session=abc123")
+        reading = parse_balance(payload, self._NOW)
 
-        assert reading.session_reset_granularity == 3600
-        assert reading.weekly_reset_granularity == 60
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_sends_cookie_header(self, mock_client_cls):
-        client = self._mock_get(mock_client_cls, text=_ollama_html())
-
-        fetch_ollama_usage("session=abc123")
-        headers = client.get.call_args[1]["headers"]
-        assert headers["Cookie"] == "session=abc123"
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_hourly_label_also_accepted(self, mock_client_cls):
-        html = _ollama_html().replace("Session usage", "Hourly usage")
-        self._mock_get(mock_client_cls, text=html)
-
-        reading = fetch_ollama_usage("session=abc123")
         assert reading.session_percent == 72.5
+        assert reading.weekly_percent is None
+        assert reading.weekly_resets_at is None
+
+    def test_remaining_percent_is_clamped(self):
+        reading = parse_balance(_ollama_legacy_balance(-5, 130), self._NOW)
+        assert reading.session_percent == 100.0
+        assert reading.weekly_percent == 0.0
+
+    def test_dollar_plan_becomes_monthly_scoped_window(self):
+        reading = parse_balance(_ollama_dollar_balance(), self._NOW)
+
+        assert reading.session_percent is None
+        assert reading.weekly_percent is None
+        assert reading.scoped_limits is not None
+        (monthly,) = reading.scoped_limits
+        assert monthly.name == "Monthly"
+        assert monthly.percent == 27.5
+        assert monthly.resets_at == datetime(2026, 10, 15, 9, 30, 0)
+        assert reading.detail == "$72.50 of $100.00 left, +$25.00 purchased"
+
+    def test_dollar_plan_overspent_clamps_to_full(self):
+        payload = _ollama_dollar_balance()
+        payload["included"]["balance_usd"] = -3
+        del payload["purchased"]
+
+        reading = parse_balance(payload, self._NOW)
+
+        assert reading.scoped_limits[0].percent == 100.0
+        assert reading.detail == "-$3.00 of $100.00 left"
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            [],
+            {},
+            {"included": None},
+            {"included": {}},
+            {"included": {"session": {"remaining_percent": "lots"}}},
+            {"included": {"balance_usd": 5, "allowance_usd": 0}},
+            {"included": {"session": {"remaining_percent": True}}},
+        ],
+    )
+    def test_unrecognised_shapes_raise_fetch_error(self, payload):
+        with pytest.raises(FetchError):
+            parse_balance(payload, self._NOW)
+
+    @pytest.mark.parametrize("status_code", [401, 403])
+    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
+    def test_rejected_key_raises_auth_error(self, mock_client_cls, status_code):
+        self._mock_get(mock_client_cls, {"error": "unauthorized"}, status_code)
+        with pytest.raises(FetchAuthError):
+            fetch_ollama_usage("revoked")
 
     @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_bar_width_fallback(self, mock_client_cls):
-        html = _ollama_html().replace("% used", " percent")
-        self._mock_get(mock_client_cls, text=html)
+    def test_429_carries_retry_after(self, mock_client_cls):
+        self._mock_get(mock_client_cls, {}, 429, headers={"Retry-After": "42"})
+        with pytest.raises(FetchRateLimitError) as excinfo:
+            fetch_ollama_usage("ollama-key")
+        assert excinfo.value.retry_after_seconds == 42.0
 
-        reading = fetch_ollama_usage("session=abc123")
-        assert reading.session_percent == 72.5
+    @pytest.mark.parametrize("status_code", [303, 500, 503])
+    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
+    def test_other_statuses_raise_plain_fetch_error(self, mock_client_cls, status_code):
+        self._mock_get(mock_client_cls, {}, status_code)
+        with pytest.raises(FetchError) as excinfo:
+            fetch_ollama_usage("ollama-key")
+        assert not isinstance(excinfo.value, (FetchAuthError, FetchRateLimitError))
 
     @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_raises_fetch_error_on_http_failure(self, mock_client_cls):
+    def test_non_json_body_raises_fetch_error(self, mock_client_cls):
+        self._mock_get(mock_client_cls, ValueError("not json"))
+        with pytest.raises(FetchError):
+            fetch_ollama_usage("ollama-key")
+
+    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
+    def test_transport_error_raises_fetch_error(self, mock_client_cls):
         mock_client = MagicMock()
-        mock_client.get.side_effect = httpx.HTTPError("fail")
+        mock_client.get.side_effect = httpx.ConnectError("boom")
         mock_client.__enter__ = MagicMock(return_value=mock_client)
         mock_client.__exit__ = MagicMock(return_value=False)
         mock_client_cls.return_value = mock_client
-
         with pytest.raises(FetchError):
-            fetch_ollama_usage("session=abc123")
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_401_raises_auth_error(self, mock_client_cls):
-        self._mock_get(mock_client_cls, status_code=401)
-
-        with pytest.raises(FetchAuthError):
-            fetch_ollama_usage("session=abc123")
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_signed_out_page_raises_auth_error(self, mock_client_cls):
-        html = '<html><body><h1>Sign in to Ollama</h1><form action="/signin"></form></body></html>'
-        self._mock_get(mock_client_cls, text=html)
-
-        with pytest.raises(FetchAuthError):
-            fetch_ollama_usage("session=expired")
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_missing_usage_raises_fetch_error(self, mock_client_cls):
-        self._mock_get(mock_client_cls, text="<html><body>nothing here</body></html>")
-
-        with pytest.raises(FetchError):
-            fetch_ollama_usage("session=abc123")
-
-    @patch("usage_dashboard.server.fetch_ollama.httpx.Client")
-    def test_fetch_ollama_session_only_still_returns_reading(self, mock_client_cls):
-        html = _ollama_html()
-        html = html[: html.index("<h3>Weekly usage</h3>")] + "</body></html>"
-        self._mock_get(mock_client_cls, text=html)
-
-        reading = fetch_ollama_usage("session=abc123")
-        assert reading.session_percent == 72.5
-        assert reading.weekly_percent is None
-        assert reading.models is None
+            fetch_ollama_usage("ollama-key")
 
 
 class TestFetchErrorClassification:
@@ -921,38 +895,6 @@ class TestZaiResetTimes:
 
         with pytest.raises(FetchError):
             fetch_zai_usage("key")
-
-
-class TestParseRelativeReset:
-    _NOW = datetime(2026, 6, 14, 12, 0, 0)
-
-    def test_hours(self):
-        got = _parse_relative_reset("Resets in 5 hours", self._NOW)
-        assert got == (self._NOW + timedelta(hours=5), 3600)
-
-    def test_days(self):
-        got = _parse_relative_reset("resets in 2 days", self._NOW)
-        assert got == (self._NOW + timedelta(days=2), 86400)
-
-    def test_combined_day_and_hours(self):
-        # Granularity is the SMALLEST unit named: "1 day 3 hours" carries
-        # hour-resolution even though days also appear.
-        got = _parse_relative_reset("Resets in 1 day 3 hours", self._NOW)
-        assert got == (self._NOW + timedelta(days=1, hours=3), 3600)
-
-    def test_minutes_abbreviated(self):
-        got = _parse_relative_reset("resets in 45 min", self._NOW)
-        assert got == (self._NOW + timedelta(minutes=45), 60)
-
-    def test_weeks(self):
-        got = _parse_relative_reset("resets in 1 week", self._NOW)
-        assert got == (self._NOW + timedelta(weeks=1), 604800)
-
-    def test_no_match_returns_none(self):
-        assert _parse_relative_reset("no countdown here", self._NOW) is None
-
-    def test_phrase_without_duration_returns_none(self):
-        assert _parse_relative_reset("resets in a moment", self._NOW) is None
 
 
 class TestOpenCodeMarkupResolution:

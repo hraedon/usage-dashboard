@@ -1,4 +1,4 @@
-"""Cookie-scraping login helpers for Ollama and OpenCode Go.
+"""Cookie-scraping login helpers for OpenCode Go.
 
 The Claude and Codex PKCE tests that used to live here went with the flows
 themselves in Plan 005; enrolment is now covered by test_cli_enrolment.py.
@@ -6,35 +6,23 @@ themselves in Plan 005; enrolment is now covered by test_cli_enrolment.py.
 from __future__ import annotations
 
 from usage_dashboard.cli import (
-    _ollama_cookies,
     _opencode_auth_cookie,
-    _serialize_cookie_header,
     _workspace_id_from,
 )
 
 
-class TestOllamaCookieHelpers:
-    def test_filters_to_ollama_domain(self) -> None:
-        cookies = [
-            {"name": "session", "value": "abc", "domain": "ollama.com"},
-            {"name": "sub", "value": "x", "domain": ".ollama.com"},
-            {"name": "other", "value": "y", "domain": "workos.com"},
-            {"name": "ga", "value": "z", "domain": ".google.com"},
-        ]
-        kept = _ollama_cookies(cookies)
-        names = {c["name"] for c in kept}
-        assert names == {"session", "sub"}
+class TestOllamaHasNoLoginCommand:
+    def test_login_choices_exclude_ollama(self, monkeypatch, capsys) -> None:
+        """Plan 012: Ollama is an API key, so there is no browser login."""
+        import pytest
 
-    def test_serialize_cookie_header(self) -> None:
-        cookies = [
-            {"name": "session", "value": "abc", "domain": "ollama.com"},
-            {"name": "sub", "value": "x", "domain": ".ollama.com"},
-        ]
-        assert _serialize_cookie_header(cookies) == "session=abc; sub=x"
+        from usage_dashboard import cli
 
-    def test_empty_when_no_ollama_cookies(self) -> None:
-        cookies = [{"name": "other", "value": "y", "domain": "workos.com"}]
-        assert _serialize_cookie_header(_ollama_cookies(cookies)) == ""
+        monkeypatch.setattr("sys.argv", ["usage-dashboard", "login", "ollama"])
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main()
+        assert excinfo.value.code == 2
+        assert "invalid choice: 'ollama'" in capsys.readouterr().err
 
 
 class TestOpenCodeLoginHelpers:

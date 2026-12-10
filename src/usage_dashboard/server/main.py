@@ -22,7 +22,11 @@ from usage_dashboard.server.codex_app_server import (
     CodexAppServerConfig,
 )
 from usage_dashboard.server.db import Database
-from usage_dashboard.server.enrolment import EnrolmentService
+from usage_dashboard.server.enrolment import (
+    LEGACY_OLLAMA_COOKIE_KEY,
+    OLLAMA_STORE_KEY,
+    EnrolmentService,
+)
 from usage_dashboard.server.fetch_antigravity import (
     DEFAULT_AGY_BIN,
     DEFAULT_ANTIGRAVITY_HOME,
@@ -96,19 +100,30 @@ def _resolve_opencode_workspace(
     return stored if isinstance(stored, str) and stored else env_value
 
 
+def _prune_ollama_cookie(token_store: TokenStore) -> None:
+    """Drop the pre-Plan-012 ``ollama`` session-cookie entry, if any.
+
+    Ollama is read with an API key now (stored under ``OLLAMA_STORE_KEY``);
+    the scraped cookie it replaced is dead weight and a credential besides.
+    """
+    if token_store.has_entry(LEGACY_OLLAMA_COOKIE_KEY):
+        token_store.remove(LEGACY_OLLAMA_COOKIE_KEY)
+        logger.info("Removed the pre-Plan-012 ollama cookie from the token store")
+
+
 def _resolve_cookie(
     token_store: TokenStore,
     env_cookie: str | None,
     store_key: str,
 ) -> str | None:
-    """Decide which scraped session cookie to run with (WI-017).
+    """Decide which opaque credential to run with (WI-017).
 
     For a single opaque credential string: only (re)seed from the env when the Secret
     differs from what we last seeded (first boot or a deliberate re-login);
     otherwise prefer the persisted cookie so a pod restart keeps it.
 
-    *store_key* namespaces the credential, so each cookie-authenticated
-    provider (ollama, opencode) seeds and persists independently.
+    *store_key* namespaces the credential, so each provider (the OpenCode
+    cookie, the Ollama API key) seeds and persists independently.
     """
     persisted = token_store.get_credential(store_key)
 
@@ -202,8 +217,10 @@ def main() -> None:
     # code change (defaults ≈ 80% / 95% of the Pro cap).
     zai_tokens_warn = _optional_int_env("ZAI_WEEK_TOKENS_WARN")
     zai_tokens_crit = _optional_int_env("ZAI_WEEK_TOKENS_CRIT")
-    ollama_cookie = os.environ.get("OLLAMA_COOKIE") or None
-    # Optional OpenCode Go workspace. Scraped like ollama, but needs two halves:
+    # Optional Ollama API key (Plan 012): the documented /api/balance endpoint
+    # replaced the settings-page cookie scrape.
+    ollama_api_key = os.environ.get("OLLAMA_API_KEY") or None
+    # Optional OpenCode Go workspace. Scraped with a browser cookie, in two halves:
     # the workspace id (stable, `wrk_…`) and the `auth` browser cookie.
     opencode_workspace_id = os.environ.get("OPENCODE_WORKSPACE_ID") or None
     opencode_cookie = os.environ.get("OPENCODE_COOKIE") or None
@@ -233,8 +250,9 @@ def main() -> None:
     database = Database(db_path)
     database.initialize()
 
-    # Token store lives on the PVC alongside the DB: scraped session cookies
-    # (seeded from the k8s Secret) and the OpenCode workspace id. Claude's
+    # Token store lives on the PVC alongside the DB: the OpenCode cookie and
+    # workspace id and the Ollama API key (each seeded from the k8s Secret, or
+    # stored by the /login pane). Claude's
     # credentials live in CLI profiles beside it (Plan 009), not here.
     token_store = TokenStore(os.path.join(db_dir or "/data", "tokens.json"))
 
@@ -242,14 +260,15 @@ def main() -> None:
     # enrolment reload re-runs the same seed-from-env resolution, and it must
     # see the Secret's values, not the store's (Plan 006).
     env_credentials = {
-        "ollama_cookie": ollama_cookie,
+        "ollama_api_key": ollama_api_key,
         "opencode_cookie": opencode_cookie,
         "opencode_workspace_id": opencode_workspace_id,
     }
 
     claude_profile = _resolve_claude_profile(token_store, "claude", claude_bin)
     claude_work_profile = _resolve_claude_profile(token_store, "claude_work", claude_bin)
-    ollama_cookie = _resolve_cookie(token_store, ollama_cookie, "ollama")
+    _prune_ollama_cookie(token_store)
+    ollama_api_key = _resolve_cookie(token_store, ollama_api_key, OLLAMA_STORE_KEY)
     opencode_cookie = _resolve_cookie(token_store, opencode_cookie, "opencode")
     opencode_workspace_id = _resolve_opencode_workspace(token_store, opencode_workspace_id)
     codex_client = _build_codex_client(codex_mode, codex_home, codex_bin)
@@ -276,7 +295,7 @@ def main() -> None:
         zai_key=zai_api_key,
         zai_tokens_warn=zai_tokens_warn,
         zai_tokens_crit=zai_tokens_crit,
-        ollama_cookie=ollama_cookie,
+        ollama_api_key=ollama_api_key,
         opencode_workspace_id=opencode_workspace_id,
         opencode_cookie=opencode_cookie,
         codex_client=codex_client,
@@ -300,8 +319,8 @@ def main() -> None:
             claude_work_profile=_resolve_claude_profile(
                 token_store, "claude_work", claude_bin
             ),
-            ollama_cookie=_resolve_cookie(
-                token_store, env_credentials["ollama_cookie"], "ollama"
+            ollama_api_key=_resolve_cookie(
+                token_store, env_credentials["ollama_api_key"], OLLAMA_STORE_KEY
             ),
             opencode_cookie=_resolve_cookie(
                 token_store, env_credentials["opencode_cookie"], "opencode"

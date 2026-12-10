@@ -21,3 +21,4 @@ the same way. The ledger is small enough to read before numbering, and
 | 009 | [Claude credentials owned by the CLI](009-claude-cli-owned-credentials.md) | implemented 2026-11-08 (WP-1 trigger: `claude -p /usage`) |
 | 010 | [Pi cellular fallback for dashboard readings](010-pi-cellular-fallback.md) | implemented 2026-11-23; firewall + routing rehearsed on a real kernel, bench qualification pending |
 | 011 | [Claude CLI usage (`claude -p /usage`) and CLI pin bumps](011-claude-cli-usage.md) | implemented 2026-12-04 (WI-044) |
+| 012 | [Ollama usage from `/api/balance`](012-ollama-balance-api.md) | implemented 2026-12-10 |
