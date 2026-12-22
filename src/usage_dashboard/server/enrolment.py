@@ -542,6 +542,8 @@ class EnrolmentService:
         return job.to_dict()
 
     def _run_codex_job(self, job: EnrolmentJob, paused: bool) -> None:
+        returncode = 0
+        error: str | None = None
         try:
             # Late import keeps this the monkeypatch seam for tests and lets
             # api.py import this module without pulling the CLI's deps.
@@ -561,21 +563,28 @@ class EnrolmentService:
                 present=present,
             )
         except SystemExit as exc:
-            job.finish(1, f"login_codex exited: {exc.code}")
+            returncode, error = 1, f"login_codex exited: {exc.code}"
         except BaseException as exc:  # noqa: BLE001 - the bracket must survive anything
-            job.finish(1, f"{type(exc).__name__}: {exc}")
+            returncode, error = 1, f"{type(exc).__name__}: {exc}"
             logger.exception("codex enrolment job failed")
         else:
             job.emit("Codex enrolment CLI completed.")
-            job.finish(0)
         finally:
-            if paused and self._codex_resume is not None:
+            # Resume even when this job paused nothing: an earlier resume may
+            # have failed and left the scheduler paused with no client, and
+            # this login is what brings it back. A no-op when not paused.
+            if self._codex_resume is not None:
                 try:
-                    self._codex_resume()
-                    job.emit("Codex App Server client resumed.")
+                    if self._codex_resume():
+                        job.emit("Codex App Server client resumed.")
+                    elif paused:
+                        job.emit("WARNING: nothing to resume; the Codex tile stays paused.")
                 except Exception:  # noqa: BLE001 - report, but the job outcome stands
                     logger.exception("codex resume failed after enrolment")
                     job.emit("WARNING: resume failed; the Codex tile stays paused.")
+            # Only now is the job over: finishing it before the resume would
+            # let a second login start and share CODEX_HOME with the client.
+            job.finish(returncode, error)
             self._finish_active(job)
         if job.state == "succeeded":
             self._notify_success(job.provider)

@@ -137,7 +137,13 @@ def parse_balance(payload: object, now: datetime) -> Reading:
             fetched_at=now,
             stale=False,
             detail=detail,
-            scoped_limits=[ScopedLimit(name=_MONTHLY, percent=used, resets_at=until)],
+            # Purchased credit keeps the account usable past the allowance, so
+            # the window only binds when there is none.
+            scoped_limits=[
+                ScopedLimit(
+                    name=_MONTHLY, percent=used, resets_at=until, is_active=not purchased
+                )
+            ],
         )
 
     raise FetchError("Ollama balance response missing usage data")

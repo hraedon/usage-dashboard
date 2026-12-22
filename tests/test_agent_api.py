@@ -11,6 +11,7 @@ import pytest
 from usage_dashboard.server.api import _same_api_key, create_app
 from usage_dashboard.server.capacity import account_capacity
 from usage_dashboard.server.db import Database
+from usage_dashboard.server.fetch_ollama import parse_balance
 from usage_dashboard.shared.models import Provider, Reading, ReadingStatus, ScopedLimit
 
 NOW = datetime(2026, 9, 5, 12, tzinfo=timezone.utc)
@@ -308,3 +309,19 @@ def test_capacity_queries_leave_database_and_scheduler_unchanged(api):
         assert request(app, "/api/v1/agent/capacity" + query).status_code == 200
     assert list(db._conn.iterdump()) == before
     assert scheduler.mock_calls == []
+
+
+@pytest.mark.parametrize("purchased,assessment", [(0, "known_blocked"), (10, "unknown")])
+def test_exhausted_ollama_monthly_allowance_blocks_without_purchased_credit(
+    purchased, assessment
+):
+    value = parse_balance({
+        "included": {
+            "balance_usd": 0, "allowance_usd": 20,
+            "period": {"until": (NOW + timedelta(days=1)).isoformat()},
+        },
+        "purchased": {"balance_usd": purchased},
+    }, NOW)
+    result = assess(value)
+    assert result.assessment == assessment
+    assert result.windows[0].scope == "account"

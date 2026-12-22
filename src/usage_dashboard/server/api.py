@@ -267,6 +267,24 @@ def _bar_row(label: str, percent: float | None, resets_at: datetime | None, now:
     )
 
 
+def _reading_time_utc(reading: Reading) -> datetime:
+    fetched = reading.fetched_at
+    return (
+        fetched.replace(tzinfo=timezone.utc)
+        if fetched.tzinfo is None
+        else fetched.astimezone(timezone.utc)
+    )
+
+
+def _age_text(fetched: datetime, now: datetime) -> str:
+    minutes = max(0, -_seconds_until_reset(fetched, now)) // 60
+    if minutes < 60:
+        return f"{minutes}m ago"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // (24 * 60)}d ago"
+
+
 def _account_rows(reading: Reading, now: datetime, label: str = "") -> str:
     prefix = f"{label} " if label else ""
     rows = ""
@@ -280,6 +298,16 @@ def _account_rows(reading: Reading, now: datetime, label: str = "") -> str:
         )
     for sl in reading.scoped_limits or []:
         rows += _bar_row(f"{prefix}{sl.name}", sl.percent, sl.resets_at, now)
+    # Use the reading's own timestamp: the page-wide maximum can hide a
+    # slower account. Offline placeholders also carry fetched_at, so avoid
+    # implying that this timestamp proves a successful provider fetch.
+    fetched = _reading_time_utc(reading)
+    timestamp = fetched.isoformat().replace("+00:00", "Z")
+    rows += (
+        f'<div class="reading-time">{html.escape(prefix)}Reading time '
+        f'<time datetime="{timestamp}">{fetched:%Y-%m-%d %H:%M:%S} UTC</time> '
+        f"({_age_text(fetched, now)})</div>"
+    )
     return rows
 
 
@@ -342,7 +370,7 @@ def _render_dashboard_html(readings: list[Reading], now: datetime) -> str:
             f"{body}</section>"
         )
 
-    fetched = max((r.fetched_at for r in readings), default=now)
+    fetched = max((_reading_time_utc(r) for r in readings), default=now)
     provider_count = len(cards)
     provider_word = "provider" if provider_count == 1 else "providers"
     # The Umans wallet capsule (Plan 004): the web counterpart of the touch
@@ -362,7 +390,7 @@ def _render_dashboard_html(readings: list[Reading], now: datetime) -> str:
         f"{provider_count} {provider_word}</span></h1></header>"
     )
     footer = (
-        f"fetched {fetched.strftime('%Y-%m-%d %H:%M:%S')} UTC "
+        f"Latest reading time {fetched.strftime('%Y-%m-%d %H:%M:%S')} UTC "
         "&middot; refreshes every 5&ndash;30m (adaptive)"
     )
     return f"""<!DOCTYPE html>
@@ -429,6 +457,8 @@ h2 {{ margin:0 0 10px; font-size:1.05rem; letter-spacing:0.04em; }}
 .resets.reset-near, .resets.reset-expired {{ color:{_CSS_YELLOW};
   font-weight:700; }}
 .resets.reset-distant {{ color:#969696; }}
+.reading-time {{ margin:6px 0 8px; color:#969696; font-size:0.75rem;
+  line-height:1.4; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }}
 .detail {{ font-size:1.0rem; color:#ccc; font-variant-numeric:tabular-nums;
   overflow-wrap:anywhere; }}
 footer {{ text-align:center; color:#555; font-size:0.7rem; margin-top:12px; }}
@@ -451,7 +481,7 @@ def _same_api_key(supplied: str, expected: str) -> bool:
 
 
 # Request bodies for the enrolment routes. Module level, not local to
-# create_app: the module's  postpones
+# create_app: the module's `from __future__ import annotations` postpones
 # annotation evaluation, and FastAPI resolves parameter annotations in module
 # scope — a locally-defined model is invisible there and degrades to a query
 # parameter (the 422 this comment replaces).
@@ -498,7 +528,7 @@ def _make_auth_dependency(
 def create_app(
     api_key: str,
     db: Database,
-    configured_providers: Iterable[Provider] | None = None,
+    configured_providers: Iterable[Provider] | Callable[[], Iterable[Provider]] | None = None,
     schedule_config: ScheduleConfig | None = None,
     scheduler: FetchScheduler | None = None,
     enrolment: EnrolmentService | None = None,
@@ -549,19 +579,23 @@ def create_app(
     # Only report providers that are actually configured. A provider that was
     # never configured is omitted entirely rather than fabricated as "offline",
     # so a real outage (configured but not reporting) is distinguishable from
-    # an absent config (WI-003). ``None`` means "assume all providers".
-    providers: list[Provider] = (
-        list(configured_providers)
-        if configured_providers is not None
-        else list(Provider)
-    )
+    # an absent config (WI-003). A callable follows runtime enrollment while
+    # static iterables retain their startup snapshot semantics, including
+    # enum classes that are both iterable and callable.
+    if callable(configured_providers) and not isinstance(configured_providers, Iterable):
+        provider_source = configured_providers
+    else:
+        configured = tuple(Provider if configured_providers is None else configured_providers)
+
+        def provider_source() -> Iterable[Provider]:
+            return configured
 
     def _reported_readings() -> list[Reading]:
         readings: dict[Provider, Reading] = db.get_latest_readings()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         return [
             readings.get(provider) or make_offline_reading(provider, now)
-            for provider in providers
+            for provider in provider_source()
         ]
 
     @agent_api.get("/agent/capacity", tags=["agents"], **EXTERNAL)
@@ -572,6 +606,7 @@ def create_app(
         _user: None = Depends(agent_auth),
     ) -> CapacitySnapshot:
         """Assess cached reported limits; does not reserve quota or predict job completion."""
+        providers = tuple(provider_source())
         if account is not None and account not in providers:
             raise HTTPException(status_code=404, detail="account_not_configured")
         selected = [account] if account is not None else providers
@@ -769,6 +804,10 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+        # The liveness probe: fail only when polling itself has stopped, so
+        # the pod is restarted. A failing provider is not a dead server.
+        if scheduler is not None and not scheduler.is_healthy():
+            raise HTTPException(status_code=503, detail="scheduler stopped")
         return {"status": "ok"}
 
     # Mount the authenticated surface twice: canonically under /api/v1, and at

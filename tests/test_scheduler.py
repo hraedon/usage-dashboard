@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -8,8 +11,8 @@ from unittest.mock import MagicMock
 from usage_dashboard.server.claude_profile import ClaudeProfileConfig
 from usage_dashboard.server.db import Database
 from usage_dashboard.server.fetch_antigravity import AntigravityConfig
-from usage_dashboard.server.fetch_types import FetchAuthError, FetchError
-from usage_dashboard.server.scheduler import FetchScheduler
+from usage_dashboard.server.fetch_types import FetchAuthError, FetchError, FetchRateLimitError
+from usage_dashboard.server.scheduler import _WEDGED_AFTER_SECONDS, FetchScheduler
 from usage_dashboard.shared.models import (
     ALERT_WARN,
     THROTTLE_BOXED,
@@ -1046,3 +1049,99 @@ class TestOllamaAuthFailureSignal:
         reading = db.get_latest_readings()[Provider.OLLAMA]
         assert reading.status is ReadingStatus.STALE
         assert reading.detail is None
+
+
+class TestLoopSurvival:
+    """WI-045: a database that cannot be written must not end polling, and a
+    loop that has ended or wedged must be visible to the liveness probe."""
+
+    @staticmethod
+    def _unwritable(tmp_path) -> Database:
+        db = Database(str(tmp_path / "sched.db"))
+        db.initialize()
+
+        def full(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        db.store_reading = full  # type: ignore[method-assign]
+        db.increment_failures = full  # type: ignore[method-assign,assignment]
+        return db
+
+    def test_loop_outlives_a_failure_to_record_a_failure(self, tmp_path):
+        scheduler = FetchScheduler(self._unwritable(tmp_path), zai_key="z")
+        fetched = threading.Event()
+
+        def fetch() -> Reading:
+            fetched.set()
+            return _make_reading(provider=Provider.ZAI)
+
+        scheduler._get_fetch_tasks = lambda: [(Provider.ZAI, fetch)]  # type: ignore[method-assign]
+        scheduler.start()
+        try:
+            assert fetched.wait(5)
+            deadline = time.monotonic() + 5
+            while not scheduler.schedule_snapshot()[Provider.ZAI]["failures"]:
+                assert time.monotonic() < deadline, "failure was never backed off"
+                time.sleep(0.01)
+            assert scheduler._thread is not None and scheduler._thread.is_alive()
+            assert scheduler.is_healthy()
+        finally:
+            scheduler.stop()
+
+    def test_unrecordable_failure_still_backs_off(self, tmp_path):
+        scheduler = FetchScheduler(self._unwritable(tmp_path), zai_key="z")
+        fetch = MagicMock(side_effect=FetchError("boom"))
+        for expected in (300.0, 600.0):
+            scheduler._fetch_one(Provider.ZAI, fetch)
+            assert scheduler.schedule_snapshot()[Provider.ZAI]["interval_seconds"] == expected
+
+    def test_health_tracks_the_loop_not_the_providers(self, tmp_path):
+        db = Database(str(tmp_path / "sched.db"))
+        db.initialize()
+        scheduler = FetchScheduler(db, zai_key="z")
+        assert scheduler.is_healthy()  # never started
+
+        scheduler._fetch_one(Provider.ZAI, MagicMock(side_effect=FetchError("down")))
+        assert scheduler.is_healthy()
+
+        scheduler._thread = MagicMock()
+        scheduler._thread.is_alive.return_value = True
+        scheduler._last_progress = time.monotonic() - _WEDGED_AFTER_SECONDS + 60
+        assert scheduler.is_healthy()
+        scheduler._last_progress = time.monotonic() - _WEDGED_AFTER_SECONDS - 1
+        assert not scheduler.is_healthy()
+        scheduler._last_progress = time.monotonic()
+        scheduler._thread.is_alive.return_value = False
+        assert not scheduler.is_healthy()
+
+
+class TestRefreshHonoursRateLimit:
+    def test_refresh_skips_only_the_rate_limited_provider(self, tmp_path):
+        db = Database(str(tmp_path / "sched.db"))
+        db.initialize()
+        scheduler = FetchScheduler(db)
+        limited = MagicMock(side_effect=FetchRateLimitError("429", retry_after_seconds=7200))
+        failing = MagicMock(side_effect=FetchError("boom"))
+        scheduler._get_fetch_tasks = lambda: [  # type: ignore[method-assign]
+            (Provider.CLAUDE, limited), (Provider.ZAI, failing),
+        ]
+        scheduler.fetch_now()
+        scheduler.fetch_now()
+        assert limited.call_count == 1
+        assert failing.call_count == 2
+
+        # Once the wait has passed, a refresh asks again and success clears it.
+        sched = scheduler._schedules[Provider.CLAUDE]
+        sched.rate_limited_until = scheduler._now() - timedelta(seconds=1)
+        limited.side_effect = None
+        limited.return_value = _make_reading()
+        scheduler.fetch_now()
+        assert limited.call_count == 2
+
+    def test_the_wait_survives_an_unwritable_database(self, tmp_path):
+        scheduler = FetchScheduler(TestLoopSurvival._unwritable(tmp_path))
+        limited = MagicMock(side_effect=FetchRateLimitError("429", retry_after_seconds=900))
+        scheduler._get_fetch_tasks = lambda: [(Provider.OLLAMA, limited)]  # type: ignore[method-assign]
+        scheduler.fetch_now()
+        scheduler.fetch_now()
+        assert limited.call_count == 1

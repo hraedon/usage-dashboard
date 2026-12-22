@@ -154,6 +154,40 @@ class TestReadingsEndpoint:
 
         asyncio.run(_test())
 
+    def test_provider_enum_is_a_static_iterable(self, tmp_path):
+        app, _ = _create_app_with_db(tmp_path, configured_providers=Provider)
+
+        async def exercise():
+            async with _client(app) as client:
+                response = await client.get(
+                    "/readings", headers={"Authorization": f"Bearer {API_KEY}"},
+                )
+                assert response.status_code == 200
+                assert [item["provider"] for item in response.json()] == [p.value for p in Provider]
+
+        asyncio.run(exercise())
+
+    def test_runtime_account_removal_hides_cached_reading(self, tmp_path):
+        configured = [Provider.OLLAMA]
+        app, db = _create_app_with_db(tmp_path, configured_providers=lambda: iter(configured))
+        db.store_reading(_make_reading(provider=Provider.OLLAMA))
+        headers = {"Authorization": f"Bearer {API_KEY}"}
+
+        async def exercise():
+            async with _client(app) as client:
+                capacity_path = "/api/v1/agent/capacity?account=ollama"
+                assert (await client.get(capacity_path, headers=headers)).status_code == 200
+
+                configured.clear()
+                assert (await client.get(capacity_path, headers=headers)).status_code == 404
+                assert (await client.get("/readings", headers=headers)).json() == []
+                dashboard = await client.get("/dashboard")
+                assert dashboard.status_code == 200
+                assert 'data-provider="ollama"' not in dashboard.text
+                assert Provider.OLLAMA in db.get_latest_readings()
+
+        asyncio.run(exercise())
+
     def test_readings_response_has_expected_fields(self, tmp_path):
         app, db = _create_app_with_db(tmp_path)
         reading = _make_reading()
@@ -223,6 +257,79 @@ class TestDashboardEndpoint:
             assert "Claude" in response.text
 
         asyncio.run(_test())
+
+    def test_dashboard_exposes_each_account_reading_time(self, tmp_path):
+        configured = [Provider.CODEX, Provider.CLAUDE, Provider.CLAUDE_WORK, Provider.OLLAMA]
+        app, db = _create_app_with_db(tmp_path, configured_providers=configured)
+        times = {
+            Provider.CODEX: datetime(2026, 1, 14, 9, 1, 2),
+            Provider.CLAUDE: datetime(2026, 1, 14, 10, 3, 4),
+            Provider.CLAUDE_WORK: datetime(2026, 1, 14, 11, 5, 6),
+            Provider.OLLAMA: datetime(2026, 1, 14, 12, 7, 8),
+        }
+        from usage_dashboard.shared.models import ScopedLimit
+
+        for provider, fetched in times.items():
+            db.store_reading(_make_reading(
+                provider=provider, fetched_at=fetched,
+                scoped_limits=[ScopedLimit('<img src=x onerror="synthetic">', 25, None)],
+                detail='<script>alert("synthetic")</script>',
+            ))
+
+        async def _test():
+            async with _client(app) as client:
+                response = await client.get("/dashboard")
+            assert response.status_code == 200
+            assert '<script>' not in response.text
+            assert '<img src=x' not in response.text
+            assert '&lt;img src=x onerror=&quot;synthetic&quot;&gt;' in response.text
+            assert API_KEY not in response.text
+            cards = dict(re.findall(
+                r'<section class="card[^>]*data-provider="([^"]+)"[^>]*>(.*?)</section>',
+                response.text, re.DOTALL,
+            ))
+            for provider, fetched in times.items():
+                card = cards["claude" if provider == Provider.CLAUDE_WORK else provider.value]
+                prefix = "work " if provider == Provider.CLAUDE_WORK else (
+                    "me " if provider == Provider.CLAUDE else ""
+                )
+                assert (
+                    f'{prefix}Reading time <time datetime="{fetched.isoformat()}Z">'
+                    f'{fetched:%Y-%m-%d %H:%M:%S} UTC</time>'
+                ) in card
+            assert cards["claude"].count('<time datetime=') == 2
+            assert cards["codex"].count('<time datetime=') == 1
+            assert "Latest reading time 2026-01-14 12:07:08 UTC" in response.text
+
+        asyncio.run(_test())
+
+    def test_dashboard_reading_time_for_work_only_quotaless_and_offline(self):
+        for provider, status in [
+            (Provider.CLAUDE_WORK, ReadingStatus.CURRENT),
+            (Provider.OPENCODE, ReadingStatus.STALE),
+            (Provider.CODEX, ReadingStatus.OFFLINE),
+        ]:
+            reading = _make_reading(
+                provider=provider, status=status,
+                session_percent=None, weekly_percent=None,
+                detail='<script>alert("synthetic")</script>',
+            )
+            text = _render_dashboard_html([reading], datetime(2026, 1, 14, 13))
+            assert text.count('<time datetime="2026-01-14T12:00:00Z">') == 1
+            assert 'Reading time <time' in text
+            assert '<script>' not in text
+            assert '&lt;script&gt;alert(&quot;synthetic&quot;)&lt;/script&gt;' in text
+            assert API_KEY not in text
+
+    def test_dashboard_reading_time_normalizes_aware_utc_without_mutating_reading(self):
+        fetched = datetime(2026, 1, 14, 17, 30, 15, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        reading = _make_reading(provider=Provider.CODEX, fetched_at=fetched)
+        text = _render_dashboard_html([reading], datetime(2026, 1, 14, 13, tzinfo=timezone.utc))
+        assert (
+            '<time datetime="2026-01-14T12:00:15Z">2026-01-14 12:00:15 UTC</time>'
+        ) in text
+        assert "Latest reading time 2026-01-14 12:00:15 UTC" in text
+        assert reading.fetched_at is fetched
 
     def test_dashboard_shows_quotaless_detail_line(self, tmp_path):
         app, db = _create_app_with_db(tmp_path)
@@ -1006,3 +1113,34 @@ class TestVersionedApiSurface:
             f"versioned routes with no legacy alias: {sorted(legacy_of - paths)}"
         )
         assert versioned, "no versioned routes registered at all"
+
+
+class TestSchedulerHealth:
+    """WI-045: /health backs the liveness probe, so it must fail when polling
+    has stopped; it used to answer ok for a server that would never poll again."""
+
+    def test_health_follows_the_scheduler(self, tmp_path):
+        db = Database(str(tmp_path / "health.db"))
+        db.initialize()
+        scheduler = MagicMock()
+        app = create_app(API_KEY, db, scheduler=scheduler)
+
+        async def _test():
+            async with _client(app) as client:
+                scheduler.is_healthy.return_value = True
+                assert (await client.get("/health")).status_code == 200
+                scheduler.is_healthy.return_value = False
+                assert (await client.get("/health")).status_code == 503
+
+        asyncio.run(_test())
+
+
+def test_dashboard_says_how_old_a_stale_reading_is():
+    now = datetime(2026, 1, 15, 8, 0, 0)
+    old = _make_reading(
+        fetched_at=now - timedelta(hours=20), stale=True, status=ReadingStatus.STALE
+    )
+    fresh = _make_reading(provider=Provider.ZAI, fetched_at=now - timedelta(minutes=4))
+    text = _render_dashboard_html([old, fresh], now)
+    assert "(20h ago)" in text
+    assert "(4m ago)" in text
