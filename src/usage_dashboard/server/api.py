@@ -522,7 +522,7 @@ def _make_auth_dependency(
 def create_app(
     api_key: str,
     db: Database,
-    configured_providers: Iterable[Provider] | None = None,
+    configured_providers: Iterable[Provider] | Callable[[], Iterable[Provider]] | None = None,
     schedule_config: ScheduleConfig | None = None,
     scheduler: FetchScheduler | None = None,
     enrolment: EnrolmentService | None = None,
@@ -573,19 +573,23 @@ def create_app(
     # Only report providers that are actually configured. A provider that was
     # never configured is omitted entirely rather than fabricated as "offline",
     # so a real outage (configured but not reporting) is distinguishable from
-    # an absent config (WI-003). ``None`` means "assume all providers".
-    providers: list[Provider] = (
-        list(configured_providers)
-        if configured_providers is not None
-        else list(Provider)
-    )
+    # an absent config (WI-003). A callable follows runtime enrollment while
+    # static iterables retain their startup snapshot semantics, including
+    # enum classes that are both iterable and callable.
+    if callable(configured_providers) and not isinstance(configured_providers, Iterable):
+        provider_source = configured_providers
+    else:
+        configured = tuple(Provider if configured_providers is None else configured_providers)
+
+        def provider_source() -> Iterable[Provider]:
+            return configured
 
     def _reported_readings() -> list[Reading]:
         readings: dict[Provider, Reading] = db.get_latest_readings()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         return [
             readings.get(provider) or make_offline_reading(provider, now)
-            for provider in providers
+            for provider in provider_source()
         ]
 
     @agent_api.get("/agent/capacity", tags=["agents"], **EXTERNAL)
@@ -596,6 +600,7 @@ def create_app(
         _user: None = Depends(agent_auth),
     ) -> CapacitySnapshot:
         """Assess cached reported limits; does not reserve quota or predict job completion."""
+        providers = tuple(provider_source())
         if account is not None and account not in providers:
             raise HTTPException(status_code=404, detail="account_not_configured")
         selected = [account] if account is not None else providers

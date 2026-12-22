@@ -154,6 +154,40 @@ class TestReadingsEndpoint:
 
         asyncio.run(_test())
 
+    def test_provider_enum_is_a_static_iterable(self, tmp_path):
+        app, _ = _create_app_with_db(tmp_path, configured_providers=Provider)
+
+        async def exercise():
+            async with _client(app) as client:
+                response = await client.get(
+                    "/readings", headers={"Authorization": f"Bearer {API_KEY}"},
+                )
+                assert response.status_code == 200
+                assert [item["provider"] for item in response.json()] == [p.value for p in Provider]
+
+        asyncio.run(exercise())
+
+    def test_runtime_account_removal_hides_cached_reading(self, tmp_path):
+        configured = [Provider.OLLAMA]
+        app, db = _create_app_with_db(tmp_path, configured_providers=lambda: iter(configured))
+        db.store_reading(_make_reading(provider=Provider.OLLAMA))
+        headers = {"Authorization": f"Bearer {API_KEY}"}
+
+        async def exercise():
+            async with _client(app) as client:
+                capacity_path = "/api/v1/agent/capacity?account=ollama"
+                assert (await client.get(capacity_path, headers=headers)).status_code == 200
+
+                configured.clear()
+                assert (await client.get(capacity_path, headers=headers)).status_code == 404
+                assert (await client.get("/readings", headers=headers)).json() == []
+                dashboard = await client.get("/dashboard")
+                assert dashboard.status_code == 200
+                assert 'data-provider="ollama"' not in dashboard.text
+                assert Provider.OLLAMA in db.get_latest_readings()
+
+        asyncio.run(exercise())
+
     def test_readings_response_has_expected_fields(self, tmp_path):
         app, db = _create_app_with_db(tmp_path)
         reading = _make_reading()

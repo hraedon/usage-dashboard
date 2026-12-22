@@ -368,7 +368,8 @@ class FetchScheduler:
         provider that is currently failing/offline. Derived from
         ``_get_fetch_tasks`` so the two can never drift (WI-003).
         """
-        return [provider for provider, _ in self._get_fetch_tasks()]
+        with self._update_lock:
+            return [provider for provider, _ in self._get_fetch_tasks()]
 
     def _get_fetch_tasks(self) -> list[tuple[Provider, Callable[[], Reading]]]:
         tasks: list[tuple[Provider, Callable[[], Reading]]] = []
