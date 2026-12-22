@@ -108,6 +108,10 @@ Idempotent — safe to re-run. Run as your normal user (it uses `sudo` itself).
 9. installs + enables the GUI service (xinit-wrapped) and the auto-update timer
 10. installs the **redeploy helper** (`/usr/local/bin/usage-dashboard-redeploy`) +
     its scoped `sudoers.d` rule, for opt-in auto-redeploy (§6) — inert until enabled
+11. installs the **Wi-Fi reconnect helper**
+    (`/usr/local/bin/usage-dashboard-wifi-reconnect`) + a no-arguments
+    `sudoers.d` rule for the GUI user, behind the overlay's Reconnect Wi-Fi
+    button (§5)
 
 Config knobs (env vars): `XRANDR_ROTATE`, `UPDATE_REF`, `APPDIR`, `VENV`,
 `RUNUSER`, `REPO_URL` (use the SSH URL + a deploy key for a private repo).
@@ -175,6 +179,20 @@ journalctl -u usage-dashboard-update --since today   # update history
 
 The X server runs on **vt1**; the GUI service `Conflicts=getty@tty1.service` so
 X owns the panel.
+
+**Reconnect Wi-Fi.** NetworkManager stops retrying a Wi-Fi profile after a few
+failed attempts, so a unit that boots before (or out of range of) its access
+point can stay off Wi-Fi for a long time. Tap the status line to open the
+overlay and tap **Reconnect Wi-Fi**: it turns the Wi-Fi radio on if needed,
+rescans, and runs `nmcli device connect` on each Wi-Fi device, then shows
+`Wi-Fi connected: <profile>` or the reason it failed. There is no automatic
+retry; the button is the retry. It runs the root helper
+`/usr/local/bin/usage-dashboard-wifi-reconnect` through a sudoers rule
+(`/etc/sudoers.d/usage-dashboard-wifi`) that permits exactly that command with
+no arguments. It only acts on Wi-Fi devices and never edits a profile.
+`install.sh` installs both. Auto-redeploy keeps the helper current but never
+writes sudoers, so **an existing unit needs `install.sh` re-run once** to get
+the rule. Until then the button reads "not permitted (re-run install.sh)".
 
 ## 6. Auto-update
 
@@ -299,6 +317,16 @@ snapshot instead of asking the server to poll the providers — but only within
 limits: never more than once per minimum gap (a minute), and never while a
 wait is running that follows a read which failed or was refused. A tap outside
 those limits is declined, and the panel says "refresh deferred".
+
+**The clock.** The Pi has no real-time clock, and without NTP over cellular
+its clock stays as far off as it was at boot (typically behind by however long
+it was powered off). Every countdown would be off by the same amount. So the
+worker records the server's `Date` header from every answer it gets, pinned to
+the kernel's monotonic clock (`clock.json` in the state dir), and the panel
+computes countdowns, the z.ai peak hint and the sleep schedule from that
+whenever the unit's clock is a minute or more out. This costs no extra data,
+and a later NTP step cannot upset it. The overlay then shows a
+`Clock: 18h 2m behind · corrected` row.
 
 ### The HAT this was built against
 

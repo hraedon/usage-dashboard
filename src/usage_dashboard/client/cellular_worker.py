@@ -50,6 +50,7 @@ real implementations of each are small classes at the bottom.
 """
 from __future__ import annotations
 
+import email.utils
 import ipaddress
 import json
 import logging
@@ -98,6 +99,10 @@ FAILURES_TO_FALL_BACK = 2
 # Only a clock far behind that (never synchronised, or reset) is called unset.
 CLOCK_SKEW_TOLERANCE_SECONDS = 3600
 
+# How far a published server-clock reference may drift from a fresh ``Date``
+# header before it is replaced: the header's own resolution, plus latency.
+CLOCK_REF_TOLERANCE_SECONDS = 2.0
+
 _MAX_CANDIDATES = 3
 _TICK_SECONDS = 0.5
 _INTERFACE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$")
@@ -130,6 +135,9 @@ class FetchOutcome:
     payload: list[dict[str, Any]] | None = None
     status: int | None = None
     reason: str = ""
+    # The server's clock per the response's ``Date`` header (Unix seconds),
+    # whatever the status; None without a usable header or without a response.
+    server_date: float | None = None
 
     @property
     def reachable(self) -> bool:
@@ -474,8 +482,13 @@ class ReadingsWorker:
         now: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], bool] | None = None,
+        clock_monotonic: Callable[[], float] = cache.system_monotonic,
+        boot_id: Callable[[], str] = cache.boot_id,
     ) -> None:
         self._cfg = cfg
+        self._clock_monotonic = clock_monotonic
+        self._boot_id = boot_id
+        self._clock_ref: cache.ClockRef | None = None
         self._fetch = fetch
         self._link_call = link
         self._signals = signals
@@ -650,8 +663,40 @@ class ReadingsWorker:
         for ip in list(addresses)[:_MAX_CANDIDATES]:
             outcome = self._fetch.read(ip, cellular=cellular)
             if outcome.reachable:
+                # Anchored here, straight after the answer: on the cellular
+                # path the next step withdraws the route, which can take
+                # seconds the anchor must not absorb.
+                self._note_clock(outcome.server_date)
                 return outcome
         return outcome
+
+    def _note_clock(self, server_time: float | None) -> None:
+        """Publish the server's clock for the GUI (see :class:`cache.ClockRef`).
+
+        Rewritten only when the published reference no longer predicts the
+        server's time to within the header's resolution, so a healthy unit
+        does not rewrite the file on every probe."""
+        if server_time is None:
+            return
+        boot = self._boot_id()
+        if not boot:
+            return  # the GUI could never match it to its own boot
+        mono = self._clock_monotonic()
+        if self._clock_ref is not None:
+            predicted = self._clock_ref.server_now(mono, boot)
+            close_enough = (
+                predicted is not None
+                and abs(predicted - server_time) <= CLOCK_REF_TOLERANCE_SECONDS
+            )
+            if close_enough:
+                return
+        ref = cache.ClockRef(server_time=server_time, monotonic=mono, boot_id=boot)
+        try:
+            cache.write_clock(ref, self._state_dir)
+        except OSError as exc:
+            logger.warning("Cannot publish the server clock reference: %s", exc)
+            return
+        self._clock_ref = ref
 
     def _link(self, verb: str) -> LinkResult:
         """Call the privileged helper; never let it take the loop down."""
@@ -915,15 +960,33 @@ def _request(
         )
     except httpx.HTTPError as exc:
         return FetchOutcome(TRANSPORT, reason=_classify(exc))
+    date = server_date(response.headers.get("date"))
     if response.status_code != 200:
-        return FetchOutcome(HTTP, status=response.status_code)
+        return FetchOutcome(HTTP, status=response.status_code, server_date=date)
     try:
         payload: Any = response.json()
     except ValueError:
-        return FetchOutcome(HTTP, status=200, reason="payload")
+        return FetchOutcome(HTTP, status=200, reason="payload", server_date=date)
     if not is_payload(payload):
-        return FetchOutcome(HTTP, status=200, reason="payload")
-    return FetchOutcome(OK, payload=payload, status=200)
+        return FetchOutcome(HTTP, status=200, reason="payload", server_date=date)
+    return FetchOutcome(OK, payload=payload, status=200, server_date=date)
+
+
+def server_date(header: str | None) -> float | None:
+    """An HTTP ``Date`` header as Unix seconds, or None if absent or unusable.
+
+    The header has whole-second resolution and is truncated, so the true
+    instant lies somewhere in the following second: half a second is added to
+    centre the error."""
+    if not header:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(header)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None  # RFC 9110 dates are always GMT; a naive one is not one
+    return parsed.timestamp() + 0.5
 
 
 def is_payload(value: Any) -> bool:

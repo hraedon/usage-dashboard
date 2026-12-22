@@ -11,6 +11,8 @@ everything here except the two GUI signals, and the GUI only reads:
                                 server, whichever route carried it
 ``<state dir>/status.json``     what the worker is doing and why (diagnostics)
 ``<state dir>/usage.json``      bytes counted against this month's data budget
+``<state dir>/clock.json``      the server's time, anchored to this boot's
+                                monotonic clock (see :class:`ClockRef`)
 
 ``<state dir>/request/`` is the reverse channel, owned by the GUI user: the
 worker cannot write there and can only read what the GUI leaves.
@@ -26,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,9 +40,11 @@ logger = logging.getLogger(__name__)
 
 CACHE_SCHEMA = "usage-dashboard-readings-cache-v1"
 STATUS_SCHEMA = "usage-dashboard-cellular-status-v1"
+CLOCK_SCHEMA = "usage-dashboard-server-clock-v1"
 
 READINGS_FILE = "readings.json"
 STATUS_FILE = "status.json"
+CLOCK_FILE = "clock.json"
 USAGE_FILE = "usage.json"
 REQUEST_DIR = "request"
 AWAKE_FILE = "awake"
@@ -365,6 +370,122 @@ def read_status(state_dir: Path) -> WorkerStatus | None:
     except CacheFormatError as exc:
         logger.warning("Ignoring unusable cellular status: %s", exc)
         return None
+
+
+# -- server clock reference ----------------------------------------------------
+#
+# A Pi has no real-time clock, and over cellular it never synchronises time
+# (the firewall allows one destination and nothing else). Its wall clock can
+# therefore sit hours or days off real time for as long as the normal route is
+# down, and every countdown on the panel — ``resets_at - now`` — is off by the
+# same amount. The worker already receives the server's ``Date`` header with
+# every answer, over verified TLS, so it records that instant against the
+# kernel's monotonic clock. The GUI projects it forward with the same monotonic
+# clock, which a later step of the wall clock (NTP catching up once Wi-Fi
+# returns) cannot disturb. CLOCK_MONOTONIC is system-wide on Linux, so the two
+# processes share it; it restarts at boot, hence the boot id.
+
+
+@dataclass(frozen=True)
+class ClockRef:
+    """The server's time (Unix seconds) as observed at *monotonic* seconds
+    since boot *boot_id*."""
+
+    server_time: float
+    monotonic: float
+    boot_id: str
+
+    def server_now(self, monotonic_now: float, boot_id: str) -> float | None:
+        """The server's time now, or None if this reference is from another
+        boot (or either boot id is unknown) or claims a future observation."""
+        if not boot_id or boot_id != self.boot_id or monotonic_now < self.monotonic:
+            return None
+        return self.server_time + (monotonic_now - self.monotonic)
+
+
+def system_monotonic() -> float:
+    """CLOCK_MONOTONIC, named explicitly: it must be the one clock both the
+    worker and the GUI read, not merely each process's own monotonic clock."""
+    if hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    return time.monotonic()
+
+
+def boot_id(path: Path = Path("/proc/sys/kernel/random/boot_id")) -> str:
+    """The kernel's id for this boot, or "" where there is none (non-Linux)."""
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def encode_clock(ref: ClockRef) -> str:
+    return json.dumps({
+        "schema": CLOCK_SCHEMA,
+        "server_time": ref.server_time,
+        "monotonic": ref.monotonic,
+        "boot_id": ref.boot_id,
+    })
+
+
+def decode_clock(text: str) -> ClockRef:
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CacheFormatError(f"not JSON: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schema") != CLOCK_SCHEMA:
+        raise CacheFormatError("not a clock reference document")
+    try:
+        server_time = float(doc["server_time"])
+        monotonic = float(doc["monotonic"])
+        boot = doc["boot_id"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CacheFormatError(f"malformed clock reference: {exc}") from exc
+    if not isinstance(boot, str) or not all(
+        v == v and abs(v) != float("inf") for v in (server_time, monotonic)
+    ):
+        raise CacheFormatError("malformed clock reference")
+    return ClockRef(server_time=server_time, monotonic=monotonic, boot_id=boot)
+
+
+def write_clock(ref: ClockRef, state_dir: Path) -> None:
+    write_atomic(state_dir / CLOCK_FILE, encode_clock(ref))
+
+
+def read_clock(state_dir: Path) -> ClockRef | None:
+    """The worker's last clock reference, or None (absent, or unusable)."""
+    try:
+        text = (state_dir / CLOCK_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        return decode_clock(text)
+    except CacheFormatError as exc:
+        logger.warning("Ignoring unusable clock reference: %s", exc)
+        return None
+
+
+class ClockReader:
+    """Reads ``clock.json`` again only when it changed (the GUI asks every
+    frame), like :class:`CacheReader`."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self._dir = state_dir
+        self._stamp: tuple[int, int] | None = None
+        self._ref: ClockRef | None = None
+
+    def latest(self) -> ClockRef | None:
+        try:
+            stat = (self._dir / CLOCK_FILE).stat()
+        except OSError:
+            self._stamp = None
+            self._ref = None
+            return None
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if stamp != self._stamp:
+            self._stamp = stamp
+            self._ref = read_clock(self._dir)
+        return self._ref
 
 
 # -- GUI -> worker signals ---------------------------------------------------

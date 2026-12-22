@@ -113,6 +113,11 @@ class ClientFetcher:
         """Wake the poll loop early (a refresh was just requested)."""
         self._wake_event.set()
 
+    def poll_now(self) -> None:
+        """Re-read the server now instead of at the next interval (used after
+        Wi-Fi reconnects, so the panel leaves cellular data promptly)."""
+        self._poke()
+
     def request_refresh(self) -> bool:
         """Ask the server to collect fresh readings immediately (WI-012).
 
