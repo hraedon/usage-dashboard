@@ -528,14 +528,16 @@ class FetchScheduler:
         """
 
         def noting_rate_limit() -> Reading:
-            # Kept in memory before anything is written, so a refresh honours
-            # the wait even when the failure cannot be recorded.
+            # Kept in memory before anything is written, so a refresh and the
+            # loop both honour the wait even if recording it is slow or fails.
             try:
                 return fetch_fn()
             except FetchRateLimitError as exc:
-                self._schedule(provider).rate_limited_until = self._now() + timedelta(
+                sched = self._schedule(provider)
+                sched.rate_limited_until = self._now() + timedelta(
                     seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
                 )
+                sched.next_due = max(sched.next_due, sched.rate_limited_until)
                 raise
 
         try:

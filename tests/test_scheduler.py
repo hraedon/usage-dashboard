@@ -1145,3 +1145,11 @@ class TestRefreshHonoursRateLimit:
         scheduler.fetch_now()
         scheduler.fetch_now()
         assert limited.call_count == 1
+        # The loop waits as long as a refresh does.
+        assert scheduler._is_blocked(Provider.OLLAMA, scheduler._now() + timedelta(seconds=880))
+
+    def test_an_idle_loop_ticks_often_enough_to_stay_healthy(self, tmp_path):
+        db = Database(str(tmp_path / "sched.db"))
+        db.initialize()
+        scheduler = FetchScheduler(db, interval_seconds=7200)
+        assert scheduler._seconds_until_next_due([]) < _WEDGED_AFTER_SECONDS
