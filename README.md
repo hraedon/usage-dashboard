@@ -62,7 +62,7 @@ route in the OpenAPI schema to keep that true.
 | `GET /api/v1/agent/capacity` | Bearer token (`API_KEY` or `AGENT_API_KEY`) | Read-only cached account-capacity projection for agents ([contract](docs/agent-api.md)) |
 | `GET /login` + `/internal/v1/login/*` | Internal ingress (`/internal/v1/*` bearer-gated) | Browser enrolment pane for Claude, Codex, Antigravity, Ollama, and OpenCode Go |
 | `GET /dashboard` | None | Mobile-friendly HTML view of the same readings (intended for private networks; exposes usage stats only, never credentials) |
-| `GET /health` | None | Health check |
+| `GET /health` | None | Liveness: 503 when polling has stopped, never for a failing provider |
 
 ### Reading format
 
@@ -129,30 +129,31 @@ change, 5min when stable). Colour/threshold and countdown logic lives in
 
 ### Kubernetes
 
-```bash
-# Apply manifests
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/server-pvc.yaml
-kubectl apply -f k8s/server-secret.yaml      # edit with real values first
-kubectl apply -f k8s/server-deployment.yaml
-kubectl apply -f k8s/server-service.yaml
+The manifests that run in production live in the homelab GitOps repo under
+`apps/usage-dashboard`, not here. Argo CD applies them, and a deploy is a commit
+there that pins a new image by tag and digest. This repo used to carry its own
+copy in `k8s/`; nothing applied it any more, so it was removed on 2026-12-21.
 
-# Optional: per-unit backlight sleep schedules for the touch clients
-# (see *Backlight sleep schedule*)
-kubectl apply -f k8s/server-schedules-configmap.yaml
+To run it on another cluster you need:
 
-# Optional: expose the dashboard (edit the CHANGE-ME host/TLS/class values
-# first; see the comments in the file). This is two ingresses — an external one
-# exposing only the bearer-protected /readings + /schedule, and an internal one
-# exposing the full app incl. the unauthenticated /dashboard.
-kubectl apply -f k8s/server-ingress.yaml
-```
+- one Deployment with a single replica and the `Recreate` strategy, because the
+  data volume is mounted by one pod at a time;
+- a `ReadWriteOnce` volume mounted at `/data` (1 GiB in production), which holds
+  the readings, the token store and each CLI's login;
+- a liveness probe on `GET /health`, which answers 503 when polling has stopped;
+- a Secret with the keys below, passed as environment variables;
+- optionally, a ConfigMap mounted at `SCHEDULES_DIR` (see *Backlight sleep
+  schedule*).
 
-The Service is `ClusterIP`, so the dashboard is in-cluster only until you apply
-`server-ingress.yaml`. The view is **responsive** — a fluid card grid that flows
-from one column on a phone to up to four on a desktop — and the bare hostname
-(`/`) redirects to `/dashboard`. It's unauthenticated by design (usage stats
-only), so keep the hostname internal.
+**Public exposure.** A public host may route only the prefixes in
+`PUBLIC_PREFIXES` (`server/api.py`). `/dashboard` and `/login` are served without
+authentication and must stay on an internal host. `tests/test_ingress_contract.py`
+checks the app against that list, and `scripts/check-usage-dashboard-routes.py`
+in the homelab repo checks the live routes against the same list.
+
+The dashboard is **responsive**: a fluid card grid that flows from one column on
+a phone to up to four on a desktop. The bare hostname (`/`) redirects to
+`/dashboard`.
 
 Each card shows its account's **Reading time** in UTC; Claude's folded `me` and
 `work` accounts retain separate times. The footer shows the latest reading time
@@ -162,16 +163,8 @@ an offline placeholder's time can reflect when it was constructed. They do not
 guarantee a successful fetch; use the existing stale/offline status alongside
 them. Adaptive refresh timing is unchanged.
 
-Images are built and pushed to `ghcr.io/hraedon/usage-dashboard-server` and `ghcr.io/hraedon/usage-dashboard-client` via GitHub Actions on push to `main`.
-
-For rolling manifest changes out to an existing cluster, `deploy/cluster-apply.sh`
-applies everything except the secret (the committed file holds placeholders —
-applying it would clobber the live credential values), waits for the rollout,
-and then runs `scripts/verify_drift.py`, which structurally diffs the live
-objects against the committed manifests (env wiring, secret key names, ingress
-paths, configmap values — never credential values). Run it after any out-of-band
-`kubectl` change; the 2026-11-07 `AGENT_API_KEY` drift (manifest declared the
-env, the live deployment silently lacked it) is the failure class it exists for.
+Images are built and pushed to `ghcr.io/hraedon/usage-dashboard-server` by GitHub
+Actions on push to `main`.
 
 ### Secrets
 
@@ -477,10 +470,10 @@ daily HH:MM-HH:MM            # applied to all seven days (may cross midnight)
 ```
 
 **Per-unit schedules** live in the `usage-dashboard-schedules` ConfigMap, keyed
-by `UNIT_ID` (or `default`). To change one:
+by `UNIT_ID` (or `default`). To change one, edit `apps/usage-dashboard/configmaps.yaml`
+in the homelab repo, then restart the server once Argo CD has synced it:
 
 ```bash
-kubectl -n usage-dashboard edit configmap usage-dashboard-schedules
 kubectl -n usage-dashboard rollout restart deploy/usage-dashboard-server
 ```
 
