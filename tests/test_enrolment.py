@@ -227,11 +227,29 @@ class TestCodexJob:
         service = EnrolmentService(
             store, codex_pause=scheduler.pause_codex, codex_resume=scheduler.resume_codex
         )
-        for expected in ([], [Provider.CODEX]):
+        for resumed in (False, True):
             job = service.start_codex()
             _wait_for(lambda: service._active_id is None, what="codex job to finish")
             assert service.get_job(job["job_id"]).to_dict()["state"] == "succeeded"
-            assert scheduler.configured_providers() == expected
+            assert (scheduler._codex_client is not None) is resumed
+            # Paused is not unconfigured: the API keeps reporting the account.
+            assert scheduler.configured_providers() == [Provider.CODEX]
+
+    def test_job_is_running_until_the_client_has_resumed(self, store: TokenStore, monkeypatch):
+        # Otherwise a second login could start and own CODEX_HOME while this
+        # job hands it back to the scheduler.
+        self._patch_cli(monkeypatch, lambda emit: emit("done"))
+        states: list[str] = []
+        service = EnrolmentService(store, codex_pause=lambda: True)
+
+        def resume() -> bool:
+            states.extend(j.state for j in service._jobs.values())
+            return True
+
+        service._codex_resume = resume
+        service.start_codex()
+        _wait_for(lambda: service._active_id is None, what="codex job to finish")
+        assert states == ["running"]
 
     def test_cancel_is_refused(self, store: TokenStore):
         service = EnrolmentService(store)

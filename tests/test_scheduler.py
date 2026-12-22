@@ -1137,4 +1137,11 @@ class TestRefreshHonoursRateLimit:
         limited.return_value = _make_reading()
         scheduler.fetch_now()
         assert limited.call_count == 2
-        assert sched.rate_limited_until is None
+
+    def test_the_wait_survives_an_unwritable_database(self, tmp_path):
+        scheduler = FetchScheduler(TestLoopSurvival._unwritable(tmp_path))
+        limited = MagicMock(side_effect=FetchRateLimitError("429", retry_after_seconds=900))
+        scheduler._get_fetch_tasks = lambda: [(Provider.OLLAMA, limited)]  # type: ignore[method-assign]
+        scheduler.fetch_now()
+        scheduler.fetch_now()
+        assert limited.call_count == 1

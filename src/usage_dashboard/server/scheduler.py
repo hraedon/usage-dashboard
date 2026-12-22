@@ -354,7 +354,6 @@ class FetchScheduler:
             )
         sched.interval = new_interval
         sched.failures = 0
-        sched.rate_limited_until = None
         sched.last_success = reading.fetched_at
         sched.next_due = self._now() + timedelta(seconds=new_interval)
 
@@ -366,10 +365,15 @@ class FetchScheduler:
         This is the set the API should report on: a provider absent here was
         never configured (no credential), which is different from a configured
         provider that is currently failing/offline. Derived from
-        ``_get_fetch_tasks`` so the two can never drift (WI-003).
+        ``_get_fetch_tasks`` so the two can never drift (WI-003). The one
+        addition is Codex while a login has it paused: it has no client to
+        poll, but it is still a configured account.
         """
         with self._update_lock:
-            return [provider for provider, _ in self._get_fetch_tasks()]
+            configured = {provider for provider, _ in self._get_fetch_tasks()}
+            if self._codex_paused and self._codex_factory is not None:
+                configured.add(Provider.CODEX)
+        return [provider for provider in Provider if provider in configured]
 
     def _get_fetch_tasks(self) -> list[tuple[Provider, Callable[[], Reading]]]:
         tasks: list[tuple[Provider, Callable[[], Reading]]] = []
@@ -522,8 +526,20 @@ class FetchScheduler:
         be written (a full volume) raises from the failure path itself. Back
         off in memory and try again later.
         """
+
+        def noting_rate_limit() -> Reading:
+            # Kept in memory before anything is written, so a refresh honours
+            # the wait even when the failure cannot be recorded.
+            try:
+                return fetch_fn()
+            except FetchRateLimitError as exc:
+                self._schedule(provider).rate_limited_until = self._now() + timedelta(
+                    seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
+                )
+                raise
+
         try:
-            self._fetch_and_record(provider, fetch_fn)
+            self._fetch_and_record(provider, noting_rate_limit)
         except Exception as exc:
             sched = self._schedule(provider)
             sched.failures += 1
@@ -582,8 +598,6 @@ class FetchScheduler:
         sched.failures = failures
         sched.interval = backoff
         sched.next_due = now + timedelta(seconds=backoff)
-        if isinstance(exc, FetchRateLimitError):
-            sched.rate_limited_until = sched.next_due
 
         if failures >= self._offline_threshold:
             self._db.store_reading(

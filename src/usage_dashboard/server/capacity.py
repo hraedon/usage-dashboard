@@ -137,7 +137,8 @@ def account_capacity(
         windows.append(_window(
             limit.name, limit.percent, limit.resets_at, now,
             scoped=not monthly_account_limit,
-            active=monthly_account_limit or limit.is_active,
+            # Ollama says itself whether its window binds: bought credit lifts it.
+            active=limit.is_active or (monthly_account_limit and provider != Provider.OLLAMA),
         ))
 
     if freshness != "fresh":
