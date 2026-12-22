@@ -128,13 +128,17 @@ def account_capacity(
         if percent is not None or reset is not None:
             windows.append(_window(name, percent, reset, now))
     for limit in reading.scoped_limits or []:
-        # The legacy reading schema also stores OpenCode's third account-wide
-        # window here. It is an aggregate quota, not an inactive model scope.
-        monthly_account_limit = provider == Provider.OPENCODE and limit.name == "Monthly"
+        # The legacy reading schema also stores account-wide monthly windows
+        # here (OpenCode's third window, Ollama's dollar allowance). They are
+        # aggregate quotas, not inactive model scopes.
+        monthly_account_limit = (
+            provider in (Provider.OPENCODE, Provider.OLLAMA) and limit.name == "Monthly"
+        )
         windows.append(_window(
             limit.name, limit.percent, limit.resets_at, now,
             scoped=not monthly_account_limit,
-            active=monthly_account_limit or limit.is_active,
+            # Ollama says itself whether its window binds: bought credit lifts it.
+            active=limit.is_active or (monthly_account_limit and provider != Provider.OLLAMA),
         ))
 
     if freshness != "fresh":

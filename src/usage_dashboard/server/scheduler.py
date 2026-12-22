@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -45,6 +46,11 @@ logger = logging.getLogger(__name__)
 _MIN_SLEEP_SECONDS = 1.0
 _MAX_SLEEP_SECONDS = 1800.0
 
+# How long the loop may go without progress before it counts as wedged. Every
+# fetch is bounded far below this, and the longest legitimate sleep is
+# _MAX_SLEEP_SECONDS, so a slow or failing provider can never trip it.
+_WEDGED_AFTER_SECONDS = 2 * _MAX_SLEEP_SECONDS
+
 # Providers the dashboard cannot re-authenticate on its own. There is nothing
 # to refresh when one is rejected — only a human re-login helps — so an auth
 # failure parks the provider at the failure cap with an actionable detail line
@@ -80,6 +86,18 @@ class _ProviderSchedule:
     next_due: datetime
     last_success: datetime | None = None
     failures: int = 0
+    # Set by a 429 only: a manual refresh may skip the ordinary wait, but
+    # never the one the provider asked for.
+    rate_limited_until: datetime | None = None
+
+    @property
+    def due_at(self) -> datetime:
+        """When the loop may poll next. A 429's wait is kept apart from
+        ``next_due`` and only ever read here, so no other outcome (a slower
+        fetch finishing late, a failed write) can shorten it."""
+        if self.rate_limited_until is None:
+            return self.next_due
+        return max(self.next_due, self.rate_limited_until)
 
 
 class FetchScheduler:
@@ -167,6 +185,7 @@ class FetchScheduler:
         self._last_prune: datetime | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_progress = time.monotonic()
 
     # -- scheduling state ---------------------------------------------------
 
@@ -187,7 +206,7 @@ class FetchScheduler:
         sched = self._schedules.get(provider)
         if sched is None:
             return False
-        return now < sched.next_due
+        return now < sched.due_at
 
     def schedule_snapshot(self) -> dict[Provider, dict[str, Any]]:
         """Observability view of per-provider frequency and freshness."""
@@ -355,9 +374,15 @@ class FetchScheduler:
         This is the set the API should report on: a provider absent here was
         never configured (no credential), which is different from a configured
         provider that is currently failing/offline. Derived from
-        ``_get_fetch_tasks`` so the two can never drift (WI-003).
+        ``_get_fetch_tasks`` so the two can never drift (WI-003). The one
+        addition is Codex while a login has it paused: it has no client to
+        poll, but it is still a configured account.
         """
-        return [provider for provider, _ in self._get_fetch_tasks()]
+        with self._update_lock:
+            configured = {provider for provider, _ in self._get_fetch_tasks()}
+            if self._codex_paused and self._codex_factory is not None:
+                configured.add(Provider.CODEX)
+        return [provider for provider in Provider if provider in configured]
 
     def _get_fetch_tasks(self) -> list[tuple[Provider, Callable[[], Reading]]]:
         tasks: list[tuple[Provider, Callable[[], Reading]]] = []
@@ -487,11 +512,59 @@ class FetchScheduler:
         thread. Thread-safe: DB writes are serialized under the Database lock,
         and this is typically called from the API thread while the loop may be
         running concurrently.
+
+        A provider inside a 429's wait is skipped: asking again early is what
+        the provider just told us not to do.
         """
         for provider, fetch_fn in self._get_fetch_tasks():
+            sched = self._schedules.get(provider)
+            until = sched.rate_limited_until if sched is not None else None
+            if until is not None and self._now() < until:
+                logger.info("Refresh skipped %s: rate-limited until %s", provider.value, until)
+                continue
             self._fetch_one(provider, fetch_fn)
 
     def _fetch_one(
+        self,
+        provider: Provider,
+        fetch_fn: Callable[[], Reading],
+    ) -> None:
+        """Fetch and record one provider; nothing escapes to the loop.
+
+        Recording a failure writes to the database, so a database that cannot
+        be written (a full volume) raises from the failure path itself. Back
+        off in memory and try again later.
+        """
+
+        def noting_rate_limit() -> Reading:
+            # Kept in memory before anything is written, so a refresh and the
+            # loop both honour the wait even if recording it is slow or fails.
+            try:
+                return fetch_fn()
+            except FetchRateLimitError as exc:
+                sched = self._schedule(provider)
+                until = self._now() + timedelta(
+                    seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
+                )
+                # Two overlapping fetches can both be refused: keep the longer.
+                with self._update_lock:
+                    sched.rate_limited_until = max(sched.rate_limited_until or until, until)
+                raise
+
+        try:
+            self._fetch_and_record(provider, noting_rate_limit)
+        except Exception as exc:
+            sched = self._schedule(provider)
+            sched.failures += 1
+            sched.interval = self._failure_backoff(provider, sched.failures, exc)
+            sched.next_due = self._now() + timedelta(seconds=sched.interval)
+            logger.exception(
+                "Could not record the %s fetch; retrying in %.0fs",
+                provider.value,
+                sched.interval,
+            )
+
+    def _fetch_and_record(
         self,
         provider: Provider,
         fetch_fn: Callable[[], Reading],
@@ -590,21 +663,23 @@ class FetchScheduler:
         self, tasks: list[tuple[Provider, Callable[[], Reading]]]
     ) -> float:
         if not tasks:
-            return self._poll_floor
+            return min(self._poll_floor, _MAX_SLEEP_SECONDS)
         now = self._now()
-        earliest = min(self._schedule(provider).next_due for provider, _ in tasks)
+        earliest = min(self._schedule(provider).due_at for provider, _ in tasks)
         secs = (earliest - now).total_seconds()
         return max(_MIN_SLEEP_SECONDS, min(secs, _MAX_SLEEP_SECONDS))
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._last_progress = time.monotonic()
             tasks = self._get_fetch_tasks()
             now = self._now()
             for provider, fetch_fn in tasks:
                 if self._stop_event.is_set():
                     return
-                if now >= self._schedule(provider).next_due:
+                if now >= self._schedule(provider).due_at:
                     self._fetch_one(provider, fetch_fn)
+                    self._last_progress = time.monotonic()
             self._maybe_prune(now)
             self._stop_event.wait(timeout=self._seconds_until_next_due(tasks))
 
@@ -621,10 +696,26 @@ class FetchScheduler:
                 )
             self._last_prune = now
 
+    def is_healthy(self) -> bool:
+        """False once a started loop has died or stopped making progress.
+
+        Backs the liveness probe, so it must stay true while providers fail:
+        only a loop that a restart would fix counts. A scheduler that was
+        never started (or was stopped on purpose) is healthy.
+        """
+        thread = self._thread
+        if thread is None:
+            return True
+        return (
+            thread.is_alive()
+            and time.monotonic() - self._last_progress < _WEDGED_AFTER_SECONDS
+        )
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._last_progress = time.monotonic()
         self._thread = threading.Thread(
             target=self._run_loop, daemon=True
         )

@@ -5,13 +5,17 @@ import asyncio
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
 from usage_dashboard.server import enrolment as enrolment_mod
+from usage_dashboard.server import main as server_main
+from usage_dashboard.server import scheduler as scheduler_mod
 from usage_dashboard.server.api import create_app
 from usage_dashboard.server.db import Database
 from usage_dashboard.server.enrolment import (
@@ -21,6 +25,7 @@ from usage_dashboard.server.enrolment import (
 )
 from usage_dashboard.server.scheduler import FetchScheduler
 from usage_dashboard.server.token_store import TokenStore
+from usage_dashboard.shared.models import Provider, Reading, ReadingStatus
 
 API_KEY = "test-secret-key"
 
@@ -208,12 +213,124 @@ class TestCodexJob:
         assert snapshot["state"] == "failed"
         assert events == ["resume"]
 
+    def test_login_recovers_from_an_earlier_failed_resume(
+        self, store: TokenStore, tmp_path, monkeypatch
+    ):
+        # The first resume fails, so the scheduler stays paused with no client
+        # and the next pause has nothing to close. That login must still bring
+        # the tile back (WI-042).
+        self._patch_cli(monkeypatch, lambda emit: emit("done"))
+        db = Database(str(tmp_path / "codex.db"))
+        db.initialize()
+        factory = MagicMock(side_effect=[RuntimeError("no child"), MagicMock()])
+        scheduler = FetchScheduler(db, codex_client=MagicMock(), codex_factory=factory)
+        service = EnrolmentService(
+            store, codex_pause=scheduler.pause_codex, codex_resume=scheduler.resume_codex
+        )
+        for resumed in (False, True):
+            job = service.start_codex()
+            _wait_for(lambda: service._active_id is None, what="codex job to finish")
+            assert service.get_job(job["job_id"]).to_dict()["state"] == "succeeded"
+            assert (scheduler._codex_client is not None) is resumed
+            # Paused is not unconfigured: the API keeps reporting the account.
+            assert scheduler.configured_providers() == [Provider.CODEX]
+
+    def test_job_is_running_until_the_client_has_resumed(self, store: TokenStore, monkeypatch):
+        # Otherwise a second login could start and own CODEX_HOME while this
+        # job hands it back to the scheduler.
+        self._patch_cli(monkeypatch, lambda emit: emit("done"))
+        states: list[str] = []
+        service = EnrolmentService(store, codex_pause=lambda: True)
+
+        def resume() -> bool:
+            states.extend(j.state for j in service._jobs.values())
+            return True
+
+        service._codex_resume = resume
+        service.start_codex()
+        _wait_for(lambda: service._active_id is None, what="codex job to finish")
+        assert states == ["running"]
+
     def test_cancel_is_refused(self, store: TokenStore):
         service = EnrolmentService(store)
         job = service._new_job("codex", None)  # register without spawning
         with pytest.raises(EnrolmentError, match="cannot be cancelled"):
             service.cancel(job.job_id)
         service._finish_active(job)
+
+
+def test_runtime_enrolment_updates_every_current_reading_surface(tmp_path, monkeypatch):
+    agent_key = "test-agent-key"
+    monkeypatch.setenv("API_KEY", API_KEY)
+    monkeypatch.setenv("AGENT_API_KEY", agent_key)
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "readings.db"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR_PERSONAL", str(tmp_path / "personal"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR_WORK", str(tmp_path / "work"))
+    for name in ("OLLAMA_COOKIE", "OPENCODE_COOKIE", "ZAI_API_KEY", "UMANS_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CODEX_MODE", "disabled")
+    monkeypatch.setenv("ANTIGRAVITY_MODE", "disabled")
+    monkeypatch.delenv("SCHEDULES_DIR", raising=False)
+    # Drive the production wiring via ASGI. The credential callback still
+    # runs a real scheduler fetch, using a synthetic provider instead of HTTP.
+    monkeypatch.setattr(FetchScheduler, "start", lambda self: None)
+
+    def fetch_ollama(cookie):
+        assert cookie == "session=test"
+        return Reading(
+            provider=Provider.OLLAMA,
+            status=ReadingStatus.CURRENT,
+            session_percent=25,
+            session_resets_at=None,
+            weekly_percent=None,
+            weekly_resets_at=None,
+            fetched_at=datetime.now(timezone.utc),
+            stale=False,
+        )
+
+    monkeypatch.setattr(enrolment_mod, "fetch_ollama_usage", fetch_ollama)
+    monkeypatch.setattr(scheduler_mod, "fetch_ollama_usage", fetch_ollama)
+
+    async def exercise(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            operator = {"Authorization": f"Bearer {API_KEY}"}
+            agent = {"Authorization": f"Bearer {agent_key}"}
+            capacity_path = "/api/v1/agent/capacity?account=ollama"
+            readings_path = "/api/v1/readings"
+
+            before = await client.get(capacity_path, headers=agent)
+            assert before.status_code == 404
+            assert before.json()["detail"] == "account_not_configured"
+            assert (await client.get(readings_path, headers=operator)).json() == []
+            dashboard = await client.get("/dashboard")
+            assert dashboard.status_code == 200
+            assert 'data-provider="ollama"' not in dashboard.text
+
+            enrolled = await client.post(
+                "/internal/v1/login/credential",
+                json={"provider": "ollama", "credential": "session=test"},
+                headers=operator,
+            )
+            assert enrolled.status_code == 200
+            assert enrolled.json()["verified"] is True
+
+            readings = await client.get(readings_path, headers=operator)
+            assert readings.status_code == 200
+            reading, = readings.json()
+            assert reading["provider"] == "ollama"
+            assert reading["status"] == "current"
+            assert 'data-provider="ollama"' in (await client.get("/dashboard")).text
+
+            capacity = await client.get(capacity_path, headers=agent)
+            assert capacity.status_code == 200
+            account, = capacity.json()["accounts"]
+            assert account["account_id"] == "ollama"
+            assert account["freshness"] == "fresh"
+            assert account["windows"][0]["remaining_percent"] == 75
+
+    monkeypatch.setattr(server_main.uvicorn, "run", lambda app, **_: asyncio.run(exercise(app)))
+    server_main.main()
 
 
 class TestCredentialPaste:
