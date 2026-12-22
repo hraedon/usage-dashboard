@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+import httpx
 
 _logger = logging.getLogger(__name__)
 
@@ -56,3 +60,34 @@ class FetchRateLimitError(FetchError):
     def __init__(self, message: str, retry_after_seconds: float | None = None) -> None:
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+
+
+def retry_after_seconds(response: httpx.Response) -> float | None:
+    """Parse Retry-After: delay-seconds, or an HTTP-date (RFC 7231 §7.1.3).
+
+    A date in the past (or an unparseable value) yields None so the scheduler
+    falls back to its rate-limit default rather than a zero backoff.
+    """
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if retry_at is None:
+        return None
+    now = datetime.now(timezone.utc)
+    retry_at = (
+        retry_at.replace(tzinfo=timezone.utc)
+        if retry_at.tzinfo is None
+        else retry_at.astimezone(timezone.utc)
+    )
+    delta = (retry_at - now).total_seconds()
+    # A date in the past carries no usable hint; None lets the scheduler fall
+    # back to its rate-limit default instead of a zero backoff.
+    return delta if delta > 0 else None

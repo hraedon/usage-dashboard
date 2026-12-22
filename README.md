@@ -46,11 +46,21 @@ authentication, query parameters, response semantics and a Python example.
 The [`usage-dashboard capacity` CLI](docs/agent-cli.md) calls the same endpoint
 and emits JSON for agents with shell access.
 
+**Panels:** `GET /readings` also accepts an optional, separate **display
+credential** (`DISPLAY_API_KEY`, Secret key `display-api-key`). It is the token
+a Pi's cellular readings worker carries across a metered link (see *Cellular
+fallback* below), and it reaches this one route and nothing else — not
+`/refresh`, not `/history`, not `/schedule`. A test walks every authenticated
+route in the OpenAPI schema to keep that true.
+
 | Endpoint | Auth | Description |
 |----------|------|-------------|
-| `GET /readings` | Bearer token | Returns latest reading per provider as JSON |
-| `GET /history` | Bearer token | Returns stored readings for one provider over a trailing window (`?provider=<name>&hours=<1..168>`, default 24), oldest first |
-| `GET /schedule` | Bearer token | Returns the backlight sleep-schedule spec for the requesting unit (`?unit=<UNIT_ID>`, falling back to the `default` entry), or `null`. See *Backlight sleep schedule* |
+| `GET /api/v1/readings` (legacy `/readings`) | Bearer token | Returns latest reading per provider as JSON |
+| `POST /api/v1/refresh` (legacy `/refresh`) | Bearer token | Triggers an immediate poll across configured providers (rate-limited to once per 60 s) |
+| `GET /api/v1/history` (legacy `/history`) | Bearer token | Returns stored readings for one provider over a trailing window (`?provider=<name>&hours=<1..168>`, default 24), oldest first |
+| `GET /api/v1/schedule` (legacy `/schedule`) | Bearer token | Returns the backlight sleep-schedule spec for the requesting unit (`?unit=<UNIT_ID>`, falling back to the `default` entry), or `null`. See *Backlight sleep schedule* |
+| `GET /api/v1/agent/capacity` | Bearer token (`API_KEY` or `AGENT_API_KEY`) | Read-only cached account-capacity projection for agents ([contract](docs/agent-api.md)) |
+| `GET /login` + `/internal/v1/login/*` | Internal ingress (`/internal/v1/*` bearer-gated) | Browser enrolment pane for Claude, Codex, Antigravity, Ollama, and OpenCode Go |
 | `GET /dashboard` | None | Mobile-friendly HTML view of the same readings (intended for private networks; exposes usage stats only, never credentials) |
 | `GET /health` | None | Health check |
 
@@ -79,8 +89,7 @@ Status values: `current` | `stale` | `offline`
 bars (z.ai's weekly-window token total, e.g. `week req 2,273  tok 284.0M`) or
 as the whole tile body for quota-less providers.
 
-`models` is an optional per-model breakdown (Ollama's weekly segments, z.ai's
-tool calls), sorted by share — the clients show the top two on the tile title
+`models` is an optional per-model breakdown (z.ai's tool calls), sorted by share — the clients show the top two on the tile title
 and the top several in the detail view.
 
 `throttle` is a severity signal reserved for quota-less providers: `none`,
@@ -162,8 +171,9 @@ env, the live deployment silently lacked it) is the failure class it exists for.
 |-----|----------|-------------|
 | `api-key` | Yes | Shared Bearer token for server-client auth |
 | `agent-api-key` | No | Distinct read-only token for `/api/v1/agent/capacity` (Plan 008); must differ from `api-key` |
+| `display-api-key` | No | Distinct read-only token for the readings route only (Plan 010, the Pi cellular worker); must differ from `api-key` and `agent-api-key` |
 | `zai-api-key` | No | z.ai API key |
-| `ollama-cookie` | No | ollama.com browser session cookie (`name=value`; see below) |
+| `ollama-api-key` | No | Ollama API key from ollama.com/settings/keys (Plan 012; see below) |
 | `opencode-workspace-id` | No | OpenCode Go workspace id (`wrk_…`; see below) |
 | `opencode-cookie` | No | opencode.ai `auth` browser cookie (bare value, no `auth=` prefix) |
 | `umans-api-key` | No | Umans wallet API key (Plan 004) |
@@ -172,20 +182,19 @@ Plan 005 Phase C (2026-11-07) removed the deprecated `claude-*`/`codex-*` seed
 keys and the unused `ollama-email`/`ollama-password` placeholders: provider
 credentials live in the token store on the PVC (authoritative, written by
 `usage-dashboard login …` or the /login pane), and this Secret now carries only
-API tokens and browser cookies.
+API tokens and the OpenCode browser cookie.
 
-ollama.com has no usage API and no plain-HTTP login — it authenticates via
-WorkOS AuthKit (a JS-driven form plus an anti-bot device-fingerprint signal),
-so there is nothing to POST credentials to. The fetcher instead scrapes
-`ollama.com/settings` with a browser session cookie — the same approach as
-[CodexBar](https://github.com/steipete/CodexBar) and
-[ollama-usage](https://git.sr.ht/~hrbrmstr/ollama-usage). The easy way to
-obtain that cookie is `usage-dashboard login ollama` (see below); the manual
-fallback is browser devtools (Application → Cookies → ollama.com), copying the
-session cookie and storing it as `name=value`. When the cookie expires the tile
-goes stale/offline and the log says so; mint a fresh one.
+Ollama is read from its documented usage endpoint,
+`GET https://ollama.com/api/balance`, with an API key as Bearer (Plan 012). Make
+a key at ollama.com/settings/keys and put it in `ollama-api-key` (or paste it
+into the /login pane, which verifies it first). Plans with session and weekly
+limits fill the two bars with exact reset times; plans with a monthly dollar
+allowance show one "Monthly" bar plus the dollars left. A rejected key parks the
+tile with "API key rejected". Until 2026-12 the tile scraped
+`ollama.com/settings` with a WorkOS browser cookie that expired and could not be
+re-minted outside a real browser; that path is gone.
 
-OpenCode Go is the same shape: no usage API, so the fetcher scrapes
+OpenCode Go has no usage API, so the fetcher scrapes
 `opencode.ai/workspace/<wrk_…>/go` with the `auth` browser cookie. It needs
 **both** halves — the workspace id and the cookie — and stays hidden unless both
 are set. Get them with `usage-dashboard login opencode` (see below).
@@ -210,15 +219,11 @@ So the dashboard enrols a **dedicated** credential through the official Claude
 Code login, into a persistent profile on the PVC whose CLI is that credential's
 sole refresher (Plan 009) — see *Provider enrolment* below.
 
-> **Support boundary, stated plainly.** Codex usage comes from a supported
-> interface: the official App Server's `account/rateLimits/read`. Claude usage
-> does not. Anthropic publishes no subscription-quota API, so the dashboard
-> reads the undocumented `GET /api/oauth/usage` and parses the credential file
-> Claude Code writes. Both of those dependencies are deliberately quarantined
-> (`fetch_claude.py`, `claude_credentials.py`) and fail closed, but they can
-> break on any Claude Code release. Token *refresh* is no longer one of them:
-> since Plan 009 the official CLI performs it (`claude_profile.py`), so a change
-> to Anthropic's OAuth dialect is absorbed by bumping the pinned CLI.
+> **Support boundary, stated plainly.** Codex, Google Antigravity, and Claude
+> all read usage through their official vendor CLIs (`codex app-server`,
+> `agy -p /usage`, and `claude -p /usage --output-format stream-json`). Each CLI
+> owns its own sign-in, credential files, and refresh on the PVC; the dashboard
+> holds no OAuth tokens and calls no undocumented vendor usage endpoints.
 
 ### Provider enrolment (Plan 005)
 
@@ -261,23 +266,21 @@ production: `offline` → `current` with the pod at zero restarts.
 > Set `CODEX_MODE=disabled`, roll the pod, run the login, then restore
 > `app_server` and roll again.
 
-#### Claude (Plan 009: the CLI owns the credential)
+#### Claude (Plans 009 & 011: the CLI owns credentials and usage reads)
 
 Each account has a persistent Claude Code profile on the PVC —
 `CLAUDE_CONFIG_DIR=/data/claude-personal` and `/data/claude-work`. `login claude`
-runs the *official* Claude Code login inside a staging sibling of that profile,
-checks the credential carries `user:profile` **and** can read the usage
-endpoint, and only then swaps it into place. A failed, abandoned or cancelled
-ceremony is deleted and never displaces a working login.
+runs `claude auth login --claudeai` inside a staging sibling of that profile,
+verifies a live zero-turn `claude -p /usage` read against it, and only then
+swaps it into place. A failed, abandoned or cancelled ceremony is deleted and
+never displaces a working login.
 
-The profile then **stays**: it *is* the credential, and the pod's `claude` CLI
-is the family's only refresher. The dashboard reads the access token from the
-profile's `.credentials.json` on each poll and never talks to a token endpoint.
-When the token is at (or within five minutes of) expiry, or the usage endpoint
-rejects it, the fetcher runs the CLI's zero-turn `claude -p /usage` once
-(~1 s, no model turn, no cost): the CLI refreshes, rotates the refresh token and
-rewrites the file atomically, and the fetcher re-reads it. That happens a few
-times a day per account, not every poll.
+On each poll, the fetcher runs the CLI's zero-turn `claude -p /usage --output-format stream-json --verbose`
+(~1.7 s, ~308 MB peak RSS, no model turn, no cost) and parses the structured
+`usage_report.rate_limits.limits[]` payload directly — the dashboard never opens
+`.credentials.json` or calls Anthropic's OAuth endpoints. If `/usage` omits
+`rate_limits`, the fetcher runs `claude auth status --json` (~0.2 s) to
+distinguish signed-out (`FetchAuthError`) from a transient backend/429 blip.
 
 ```bash
 # personal account
@@ -395,31 +398,9 @@ Both halves are reversible for one soak period:
 
 Delete the deprecated Secret keys only after the soak.
 
-### Ollama login
-
-`login ollama` opens a real browser, lets you sign in to ollama.com by hand
-(handling any WorkOS prompt), then extracts the session cookie and prints it
-ready for the Secret. It needs the optional browser dependency:
-
-```bash
-pip install 'usage-dashboard[login]'
-playwright install chromium
-usage-dashboard login ollama
-```
-
-A browser window opens on `ollama.com`. Sign in, then press Enter at the
-prompt; the command captures the `ollama.com` cookies, verifies they parse the
-usage page, and prints an `ollama-cookie: "..."` line to load into the Secret.
-
-Because of WorkOS's anti-bot signal, this is a **local, human-in-the-loop**
-flow (run it on a machine with a display) rather than an unattended server-side
-refresh — the cookie still expires, so re-run it when the Ollama tile goes
-offline. `--headless` exists but rarely clears the anti-bot check.
-
 ### OpenCode Go login
 
-`login opencode` is the same human-in-the-loop browser flow, capturing two
-values instead of one:
+`login opencode` is a human-in-the-loop browser flow that captures two values:
 
 ```bash
 pip install 'usage-dashboard[login]'
@@ -430,8 +411,9 @@ usage-dashboard login opencode
 A browser opens on `opencode.ai`. Sign in, then **navigate to your workspace's
 Go page** (`opencode.ai/workspace/<wrk_…>/go`) so the workspace id can be read
 out of the URL, and press Enter. The command captures the `auth` cookie, reads
-the `wrk_…` id, verifies the pair against the live page, and prints both lines
-ready for the Secret. Do not sign out afterwards — that kills the cookie you
+the `wrk_…` id, verifies the pair against the live page, and prints both for
+the /login pane's OpenCode Go card (which stores them; no Secret edit or
+rollout needed). Do not sign out afterwards — that kills the cookie you
 just captured.
 
 Only providers with configured credentials are fetched.
@@ -514,6 +496,11 @@ without an SSH session:
   `import failed`) and how long ago; a failure is shown in red. **No record** (red)
   means the updater hasn't written a status yet.
 - **Changed** — when the code last actually moved.
+- **Cellular** and **Data** — only on a unit with the cellular fallback, and
+  only when there is something to say: it is on cellular (with the age of the
+  last cellular read), over its data budget, carrying an error, the worker has
+  stopped reporting, or most of the month's data is used. An ordinary healthy
+  unit shows neither, and the overlay looks exactly as before.
 
   Update health comes from two tiny files the updater writes under the state dir
   (`update-last-check`, `update-last-change`); no daemon, no config. Hostname/IPs
@@ -537,6 +524,49 @@ to 0 — blanking is what sleep is for:
   unwritable path degrades to "remembered within the session only".
 - **No-op without a controllable backlight** (dev/windowed mode): the `−`/`+`
   show `—` and do nothing — but the overlay still opens for the diagnostics.
+
+## Cellular fallback (Plan 010)
+
+A unit whose only link is a phone hotspot goes dark whenever the hotspot is
+missing or has no internet. An opted-in Pi with a cellular HAT can keep showing
+readings over the metered link instead — **readings, and nothing else**. Wi-Fi
+or Ethernet always stays the preferred path.
+
+- **The server polls the providers; the Pi fetches the stored snapshot.** Over
+  cellular that is one request, `GET /api/v1/readings`, made by a small
+  *cellular readings worker* that runs as its own system user — separate from
+  the GUI and the updater, which never use the metered link.
+- **The kernel enforces it.** An nftables policy on the modem interface lets
+  that one user reach the dashboard's address on TCP 443 and drops everything
+  else, other users sending to the same address included; a policy route selects
+  the modem for that user only; nothing is forwarded through it. The carrier's
+  default route and DNS are kept out of the system's own tables.
+- **Least privilege end to end.** The worker holds a read-only display
+  credential that reaches the readings route alone, connects to a pinned
+  address (the hostname still goes out as SNI and `Host`, so TLS is verified
+  against the name), follows no redirects and inherits no proxy.
+- **The normal route decides.** The worker falls back only after the normal
+  route stops answering; any HTTP answer, even an error, counts as reachable.
+  The first success on the normal route ends the fallback.
+- **Bounded by a budget you set.** One read per 10 minutes, only while the
+  panel is lit, counted from the modem interface's own packet counters against
+  a required monthly cap. Over the cap, the link stays off until next month.
+  A refresh tap can bring a read forward, never past a wait that follows a
+  failed or refused one.
+- **Nothing is lost when both routes fail.** The last successful payload and
+  its timestamp are preserved, shown with their age on the panel.
+
+The deny policy is loaded at every boot before NetworkManager starts. It is
+opt-in per unit; its systemd units, wrapper and sudoers rule are installed by
+hand and never auto-redeployed. The full procedure — the HAT as it really
+presents itself, stopping NetworkManager from adopting the modem, provisioning,
+the settings, verification and rollback — is in
+[`deploy/pi/README.md` §8](deploy/pi/README.md#8-cellular-fallback-opt-in--plan-010).
+The firewall and routing are rehearsed against a real kernel by
+`tests/test_cellular_link_kernel.py`, and the helper's reading of NetworkManager
+was checked against the real one. Provisioning the modem and anything needing a
+live SIM are bench items still to be done on hardware (see
+[Plan 010](plans/010-pi-cellular-fallback.md)).
 
 ## Development
 

@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 from usage_dashboard.server.claude_profile import ClaudeProfileConfig
-from usage_dashboard.server.main import _resolve_claude_profile, _resolve_cookie
+from usage_dashboard.server.enrolment import LEGACY_OLLAMA_COOKIE_KEY, OLLAMA_STORE_KEY
+from usage_dashboard.server.main import (
+    _prune_ollama_cookie,
+    _resolve_claude_profile,
+    _resolve_cookie,
+)
 from usage_dashboard.server.token_store import TokenStore
 
 
@@ -59,19 +64,7 @@ class TestResolveClaudeProfile:
         assert profile == ClaudeProfileConfig(config_dir=str(tmp_path / "personal"))
         assert store.get("claude") == ("old-access", "old-refresh")
 
-    def test_the_legacy_entry_survives_until_the_cli_rotates(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Freshly migrated: the profile still holds the store's refresh
-        # token, so the store copy is the only fallback. Keep it.
-        self._point_at(monkeypatch, tmp_path)
-        self._enrol(tmp_path / "personal", refresh="old-refresh")
-        store = TokenStore(tmp_path / "tokens.json")
-        store.save("claude", "old-access", "old-refresh")
-        assert _resolve_claude_profile(store, "claude", "claude") is not None
-        assert store.get("claude") == ("old-access", "old-refresh")
-
-    def test_the_legacy_entry_is_pruned_once_the_cli_has_rotated(
+    def test_the_legacy_entry_is_pruned_once_a_profile_exists(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         self._point_at(monkeypatch, tmp_path)
@@ -83,17 +76,6 @@ class TestResolveClaudeProfile:
         assert _resolve_claude_profile(store, "claude", "claude") is not None
         assert not store.has_entry("claude")
         assert store.get_credential("ollama") == "cookie"
-
-    def test_an_unreadable_profile_keeps_the_legacy_entry(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._point_at(monkeypatch, tmp_path)
-        (tmp_path / "personal").mkdir()
-        (tmp_path / "personal" / ".credentials.json").write_text("{broken")
-        store = TokenStore(tmp_path / "tokens.json")
-        store.save("claude", "old-access", "old-refresh")
-        _resolve_claude_profile(store, "claude", "claude")
-        assert store.has_entry("claude")
 
     def test_an_interrupted_swap_is_settled_at_startup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -176,3 +158,23 @@ class TestAntigravityMode:
         assert _build_antigravity_config("", "/h", "agy") is None
         assert _build_antigravity_config("app_server", "/h", "agy") is None
         assert "Unknown ANTIGRAVITY_MODE" in caplog.text
+
+
+class TestOllamaCookieRetirement:
+    """Plan 012: the scraped ollama cookie is pruned; the API key lives apart."""
+
+    def test_legacy_cookie_entry_is_pruned(self, tmp_path: Path) -> None:
+        store = TokenStore(tmp_path / "tokens.json")
+        store.save_credential(LEGACY_OLLAMA_COOKIE_KEY, "__Secure-session=old")
+        store.save_credential(OLLAMA_STORE_KEY, "api-key")
+        _prune_ollama_cookie(store)
+        assert not store.has_entry(LEGACY_OLLAMA_COOKIE_KEY)
+        assert store.get_credential(OLLAMA_STORE_KEY) == "api-key"
+
+    def test_prune_is_a_no_op_without_a_legacy_entry(self, tmp_path: Path) -> None:
+        store = TokenStore(tmp_path / "tokens.json")
+        _prune_ollama_cookie(store)
+        assert not store.has_entry(LEGACY_OLLAMA_COOKIE_KEY)
+
+    def test_key_store_slot_is_distinct_from_the_cookie_slot(self) -> None:
+        assert OLLAMA_STORE_KEY != LEGACY_OLLAMA_COOKIE_KEY

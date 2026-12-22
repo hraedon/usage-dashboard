@@ -4,8 +4,10 @@ Provider enrolment. Since Plan 005 the dashboard implements no OAuth flow of
 its own: Codex enrols through the official App Server's device-code login (and
 Codex keeps the tokens), and Claude enrols through the official Claude Code
 login into a persistent per-account profile that the CLI keeps owning,
-refresh included (Plan 009). Ollama and OpenCode Go still capture a
-browser session cookie, which is all their usage pages expose. Google
+refresh included (Plan 009). Ollama is read with an API key against its
+documented balance endpoint (Plan 012), so it has no login command here.
+OpenCode Go still captures a browser session cookie, which is all its usage
+page exposes. Google
 Antigravity (Plan 007) enrols through the official ``agy`` CLI's own sign-in,
 and the CLI keeps the Google token.
 
@@ -19,7 +21,6 @@ everywhere agents run.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import re
@@ -28,15 +29,8 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
-from usage_dashboard.claude_credentials import (
-    REQUIRED_SCOPE,
-    ClaudeCredential,
-    ClaudeCredentialError,
-    parse_credentials,
-)
 from usage_dashboard.client.capacity import capacity
 from usage_dashboard.server.codex_app_server import (
     DEFAULT_CODEX_BIN,
@@ -44,7 +38,6 @@ from usage_dashboard.server.codex_app_server import (
     CodexAppServerClient,
     CodexAppServerConfig,
 )
-from usage_dashboard.server.fetch_claude import fetch_claude_usage
 from usage_dashboard.server.fetch_types import FetchAuthError, FetchError
 from usage_dashboard.shared.models import Provider
 
@@ -52,43 +45,18 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Claude enrolment (Plan 009, replacing Plan 005's import)
+# Claude enrolment (Plans 009 & 011)
 #
-# The dashboard implements no Claude OAuth at all. Enrolment drives the
-# *official* Claude Code login inside a staging sibling of the account's
-# persistent CLAUDE_CONFIG_DIR (/data/claude-personal, /data/claude-work),
-# proves the credential can read usage, and then swaps the staging directory
-# into place under the profile lock (cli_home.install_home). The profile then
-# STAYS: it is the credential, and its CLI is the family's only refresher.
-#
-# This inverts Plan 005's rule. There the profile was deleted so that the
-# dashboard could be the one refresher; that left the dashboard speaking
-# Anthropic's undocumented OAuth dialect, and it broke when the token
-# endpoint started requiring a client_id (2026-11-07).
-#
-# Two dependencies remain unsupported and deliberately quarantined: reading
-# `.credentials.json` (see claude_credentials.py) and calling
-# GET /api/oauth/usage. Anthropic exposes no documented subscription-quota API,
-# and `claude setup-token` cannot help — it mints an inference token without
-# the `user:profile` scope that endpoint requires.
+# The dashboard implements no Claude OAuth and never reads `.credentials.json`
+# or calls GET /api/oauth/usage. Enrolment drives `claude auth login --claudeai`
+# inside a staging sibling of `/data/claude-personal` or `/data/claude-work`,
+# verifies live `claude -p /usage` against it, and atomically swaps it into
+# place under the profile lock (cli_home.install_home).
 # ---------------------------------------------------------------------------
 
 DEFAULT_CLAUDE_BIN = "claude"
 # CLI account selector -> account key (claude_profile.DEFAULT_PROFILE_DIRS).
-# The work account resolves and# refreshes independently of the personal one.
 CLAUDE_ACCOUNT_KEYS = {"personal": "claude", "work": "claude_work"}
-_CREDENTIALS_FILENAME = ".credentials.json"
-
-
-def _claude_cli_version(claude_bin: str) -> str | None:
-    """Best-effort `claude --version`, for naming in a schema error."""
-    try:
-        result = subprocess.run(
-            [claude_bin, "--version"], capture_output=True, text=True, timeout=30.0
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() or None
 
 
 # What the interactive login needs beyond the fetcher's allowlist: the
@@ -97,9 +65,9 @@ _CLAUDE_LOGIN_TERMINAL_ENV = ("TERM", "COLUMNS", "LINES")
 
 
 def _claude_login_env(config_dir: str) -> dict[str, str]:
-    """The login child's environment: the same allowlist the fetcher's refresh
-    trigger uses (never the pod's API key or provider secrets; a stray
-    ANTHROPIC_API_KEY would switch the CLI's auth mode), plus the terminal."""
+    """The login child's environment: the same allowlist the fetcher uses
+    (never the pod's API key or provider secrets; a stray ANTHROPIC_API_KEY
+    would switch the CLI's auth mode), plus the terminal."""
     from usage_dashboard.server.claude_profile import cli_env
 
     env = cli_env(config_dir, os.environ.get("HOME") or "/root")
@@ -110,65 +78,20 @@ def _claude_login_env(config_dir: str) -> dict[str, str]:
 
 
 def _run_official_claude_login(claude_bin: str, config_dir: str) -> None:
-    """Run the official login ceremony against an isolated config directory.
-
-    `claude auth login --claudeai` is the documented entry point and works over
-    SSH and in containers by displaying a code the operator pastes back. The
-    caller's TTY is inherited deliberately so that interaction reaches them.
-    """
+    """Run the official login ceremony against an isolated config directory."""
     try:
         result = subprocess.run(
             [claude_bin, "auth", "login", "--claudeai"], env=_claude_login_env(config_dir)
         )
     except OSError as exc:
-        raise ClaudeCredentialError(
+        raise FetchError(
             f"Could not run {claude_bin!r}: {exc}. Is the Claude Code CLI installed?"
         ) from exc
     if result.returncode != 0:
-        raise ClaudeCredentialError(
+        raise FetchError(
             f"Claude Code login exited with status {result.returncode}; "
             "existing credentials were left untouched."
         )
-
-
-def _read_imported_credential(config_dir: str, claude_bin: str) -> ClaudeCredential:
-    """Parse the credential the official login just wrote."""
-    path = Path(config_dir) / _CREDENTIALS_FILENAME
-    if not path.exists():
-        raise ClaudeCredentialError(
-            f"Claude Code wrote no {_CREDENTIALS_FILENAME} in {config_dir}. "
-            "The login did not complete, or this version stores credentials "
-            "elsewhere (a system keychain rather than a file)."
-        )
-    try:
-        raw = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise ClaudeCredentialError(f"Could not read {path}: {exc}") from exc
-    return parse_credentials(raw, cli_version=_claude_cli_version(claude_bin))
-
-
-def _validate_usage_access(credential: ClaudeCredential, provider: Provider) -> None:
-    """Prove the credential can actually read the usage endpoint.
-
-    Checked *before* the store is touched, so a credential that cannot do the
-    dashboard's one job never displaces a working one. The scope check is the
-    cheap gate; the live call is the one that cannot be fooled by absent or
-    optimistic metadata.
-    """
-    if credential.scopes_known and not credential.has_profile_scope:
-        raise ClaudeCredentialError(
-            f"Imported credential lacks the {REQUIRED_SCOPE!r} scope "
-            f"(got: {', '.join(credential.scopes) or 'none'}). "
-            "A `claude setup-token` token cannot be used here — the usage "
-            "endpoint needs a full login."
-        )
-    try:
-        fetch_claude_usage(credential.access_token, provider)
-    except FetchError as exc:
-        raise ClaudeCredentialError(
-            f"Imported credential could not read Claude usage: {exc}. "
-            "Existing credentials were left untouched."
-        ) from exc
 
 
 def login_claude(
@@ -176,12 +99,11 @@ def login_claude(
     config_dir: str | None = None,
     claude_bin: str = DEFAULT_CLAUDE_BIN,
 ) -> None:
-    """Enrol a Claude account via the official Claude Code login (Plan 009).
+    """Enrol a Claude account via the official Claude Code login (Plans 009 & 011).
 
-    Signs in inside a staging directory and, only once the credential is
-    proven to read usage, swaps it in as the account's persistent profile. A
+    Signs in inside a staging directory and, only once live `claude -p /usage`
+    succeeds against it, swaps it in as the account's persistent profile. A
     failed, abandoned or cancelled ceremony never displaces a working login.
-    No token is ever printed.
     """
     try:
         store_key = CLAUDE_ACCOUNT_KEYS[account]
@@ -195,7 +117,11 @@ def login_claude(
     provider = Provider.CLAUDE if store_key == "claude" else Provider.CLAUDE_WORK
     # POSIX-quarantined backend (fcntl-locked profile swap): imported at call
     # time so importing this module stays portable (see the module docstring).
-    from usage_dashboard.server.claude_profile import profile_dir
+    from usage_dashboard.server.claude_profile import (
+        ClaudeProfileConfig,
+        fetch_claude_profile_usage,
+        profile_dir,
+    )
     from usage_dashboard.server.cli_home import install_home, make_staging_home
 
     target = config_dir or profile_dir(store_key)
@@ -205,35 +131,37 @@ def login_claude(
 
     previous_handler = signal.signal(signal.SIGTERM, _raise_on_sigterm)
     staging: str | None = None
+    staging_lock: str | None = None
     try:
-        # A 0700 sibling of the profile, so the swap is a same-filesystem
-        # rename and the credential is never world-readable.
         staging = make_staging_home(target)
+        staging_lock = f"{os.path.abspath(staging)}.lock"
         _run_official_claude_login(claude_bin, staging)
-        credential = _read_imported_credential(staging, claude_bin)
-        _validate_usage_access(credential, provider)
-        # Past this point the verified login goes live. A late cancel must not
-        # turn that into a reported failure (the pane would then skip the
-        # immediate fetch), so ignore SIGTERM for the few remaining lines.
+        reading = fetch_claude_profile_usage(
+            ClaudeProfileConfig(config_dir=staging, binary=claude_bin), provider
+        )
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         install_home(staging, target)
         staging = None
-    except (ClaudeCredentialError, OSError) as exc:
+    except (FetchError, OSError) as exc:
         print(f"\nEnrolment failed: {exc}", file=sys.stderr)
         print("Your existing login, if any, is unchanged.", file=sys.stderr)
         sys.exit(1)
     finally:
-        # A pane cancel arrives as SIGTERM -> SystemExit (_raise_on_sigterm),
-        # which still runs this block; subprocess.run kills the login child.
         if staging is not None:
             signal.signal(signal.SIGTERM, previous_handler)
-            # A ceremony that did not complete must leave no second copy of
-            # a credential family behind.
             shutil.rmtree(staging, ignore_errors=True)
+        if staging_lock is not None:
+            try:
+                os.unlink(staging_lock)
+            except OSError:
+                pass
 
-    plan = credential.subscription_type or "unknown"
-    print(f"\nClaude '{account}' enrolled successfully (plan: {plan}).")
+    print(f"\nClaude '{account}' enrolled and verified.")
     print(f"  profile: {target}  (the Claude Code CLI owns and refreshes it)")
+    if reading.session_percent is not None:
+        print(f"  session: {reading.session_percent:.0f}% used")
+    if reading.weekly_percent is not None:
+        print(f"  weekly: {reading.weekly_percent:.0f}% used")
     print("\nThe /login pane adopts it immediately. From `kubectl exec`, an")
     print("account that was already showing picks it up on its next poll; a")
     print("newly added one needs a restart:")
@@ -242,118 +170,15 @@ def login_claude(
 
 
 # ---------------------------------------------------------------------------
-# Ollama login
-#
-# ollama.com authenticates via WorkOS AuthKit (hosted at signin.ollama.com): a
-# JS-driven React form plus an anti-bot device-fingerprint signal, so there is
-# no HTTP endpoint to POST credentials to. The fetcher only needs the resulting
-# ollama.com session cookie, so this flow drives a real browser, lets the
-# operator sign in by hand (handling any WorkOS challenge), and extracts the
-# cookie to load into the ``ollama-cookie`` secret. Mirrors the Claude login's
-# "mint then paste" UX; Playwright is a CLI-only optional dependency.
-# ---------------------------------------------------------------------------
-
-_OLLAMA_SETTINGS_URL = "https://ollama.com/settings"
-# Match the User-Agent the server's fetcher sends, so the minted session is
-# consistent with how it will later be used.
-_OLLAMA_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/126.0.0.0 Safari/537.36"
-)
-
-
-def _ollama_cookies(cookies: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """Keep only cookies scoped to the ollama.com domain."""
-    return [c for c in cookies if "ollama.com" in str(c.get("domain", ""))]
-
-
-def _serialize_cookie_header(cookies: Iterable[Mapping[str, Any]]) -> str:
-    """Render cookie dicts as a ``name=value; ...`` Cookie header value."""
-    return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-
-
-def login_ollama(headless: bool = False, verify: bool = True) -> None:
-    """Drive a browser through the ollama.com login and print the session cookie."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        print(
-            "Playwright is required for ollama login. Install it with:\n"
-            "  pip install 'usage-dashboard[login]'\n"
-            "  playwright install chromium",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    print("Opening a browser to ollama.com ...")
-    print(
-        "Sign in (handling any WorkOS prompt). When you can see your ollama\n"
-        "settings/usage page, return here and press Enter."
-    )
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=headless)
-            context = browser.new_context(user_agent=_OLLAMA_USER_AGENT)
-            page = context.new_page()
-            page.goto(_OLLAMA_SETTINGS_URL)
-            input("> Press Enter once you are signed in... ")
-            raw_cookies = context.cookies()
-            browser.close()
-    except Exception as exc:  # noqa: BLE001 - surface any browser/launch failure
-        print(f"Browser automation failed: {exc}", file=sys.stderr)
-        if headless:
-            print(
-                "Headless login rarely clears WorkOS's anti-bot check; "
-                "run without --headless on a machine with a display.",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    cookies = _ollama_cookies(raw_cookies)
-    cookie_header = _serialize_cookie_header(cookies)
-    if not cookie_header:
-        print(
-            "No ollama.com cookies captured — login may not have completed.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    if verify:
-        from usage_dashboard.server.fetch_ollama import fetch_ollama_usage
-
-        try:
-            fetch_ollama_usage(cookie_header)
-            print("\nVerified: ollama.com settings page parsed with this cookie.")
-        except Exception as exc:  # noqa: BLE001 - verification is best-effort
-            print(
-                f"\nWarning: captured a cookie but the usage fetch failed: {exc}\n"
-                "The cookie may still be valid; check the secret after loading it.",
-                file=sys.stderr,
-            )
-
-    print("\nOllama session cookie captured.\n")
-    print("Load it into the k8s Secret (server-secret.yaml):\n")
-    print(f'  ollama-cookie: "{cookie_header}"')
-    print()
-    print("Then update the Secret and roll the server, e.g.:")
-    print(
-        "  kubectl -n usage-dashboard patch secret server-secrets --type merge -p \\\n"
-        '    "{\\"stringData\\":{\\"ollama-cookie\\":\\"$COOKIE\\"}}"'
-    )
-    print("  kubectl -n usage-dashboard rollout restart deploy/usage-dashboard-server")
-
-
-# ---------------------------------------------------------------------------
 # OpenCode Go login
 #
-# Same shape as the ollama flow — a human-in-the-loop browser session, because
-# opencode.ai has no usage API and no unattended login. It captures two things:
-# the `auth` cookie and the `wrk_…` workspace id, both of which the fetcher
-# needs. Playwright's context is ephemeral (its own profile, discarded on
-# close), which is what the operator otherwise gets by using a private window:
-# the point is to end the flow by *closing the browser*, never by signing out —
-# signing out invalidates the cookie server-side and the captured value dies
-# with it.
+# A human-in-the-loop browser session, because opencode.ai has no usage API
+# and no unattended login. It captures two things: the `auth` cookie and the
+# `wrk_…` workspace id, both of which the fetcher needs. Playwright's context
+# is ephemeral (its own profile, discarded on close), which is what the
+# operator otherwise gets by using a private window: the point is to end the
+# flow by *closing the browser*, never by signing out — signing out
+# invalidates the cookie server-side and the captured value dies with it.
 # ---------------------------------------------------------------------------
 
 _OPENCODE_HOME_URL = "https://opencode.ai/auth"
@@ -451,17 +276,14 @@ def login_opencode(headless: bool = False, verify: bool = True) -> None:
             )
 
     print("\nOpenCode Go credentials captured.\n")
-    print("Load them into the k8s Secret (server-secret.yaml):\n")
-    print(f'  opencode-workspace-id: "{workspace_id or "<wrk_... not found>"}"')
-    print(f'  opencode-cookie: "{cookie}"')
+    print(f"  workspace id: {workspace_id or '<wrk_... not found>'}")
+    print(f"  auth cookie:  {cookie}")
     print()
-    print("Then update the Secret and roll the server, e.g.:")
     print(
-        "  kubectl -n usage-dashboard patch secret server-secrets --type merge -p \\\n"
-        '    "{\\"stringData\\":{\\"opencode-workspace-id\\":\\"$WORKSPACE\\",'
-        '\\"opencode-cookie\\":\\"$COOKIE\\"}}"'
+        "Paste both into the OpenCode Go card on the dashboard's /login pane.\n"
+        "It verifies them against the live page, stores them on the server and\n"
+        "the next poll uses them; no Secret edit or rollout is needed."
     )
-    print("  kubectl -n usage-dashboard rollout restart deploy/usage-dashboard-server")
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +501,7 @@ def main() -> None:
     login_parser = sub.add_parser("login", help="Log in to a provider")
     login_parser.add_argument(
         "provider",
-        choices=["claude", "ollama", "opencode", "codex", "antigravity"],
+        choices=["claude", "opencode", "codex", "antigravity"],
         help="Provider to log in to",
     )
     login_parser.add_argument(
@@ -725,13 +547,13 @@ def main() -> None:
     login_parser.add_argument(
         "--headless",
         action="store_true",
-        help="[ollama|opencode] Run the browser headless (rarely clears an "
+        help="[opencode] Run the browser headless (rarely clears an "
         "anti-bot check; opencode's sign-in needs a real window in practice)",
     )
     login_parser.add_argument(
         "--no-verify",
         action="store_true",
-        help="[ollama|opencode] Skip fetching the usage page to validate the cookie",
+        help="[opencode] Skip fetching the usage page to validate the cookie",
     )
 
     capacity_parser = sub.add_parser(
@@ -758,8 +580,6 @@ def main() -> None:
                 config_dir=args.config_dir,
                 claude_bin=args.claude_bin,
             )
-        elif args.provider == "ollama":
-            login_ollama(headless=args.headless, verify=not args.no_verify)
         elif args.provider == "opencode":
             login_opencode(headless=args.headless, verify=not args.no_verify)
         elif args.provider == "codex":

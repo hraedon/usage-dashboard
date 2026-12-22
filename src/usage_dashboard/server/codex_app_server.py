@@ -5,8 +5,8 @@ owns the OAuth flow, token persistence and refresh; this module only speaks
 its JSONL protocol over stdio and asks for account state and rate limits.
 Nothing here mints, stores or transmits an OpenAI token.
 
-Protocol facts below were verified against a real ``codex-cli 0.155.1``
-binary rather than taken from documentation:
+Protocol facts below were verified against a real ``codex-cli 0.169.0``
+(originally ``0.155.1``) binary rather than taken from documentation:
 
 - ``codex -s read-only -a never app-server`` is accepted in that flag order.
   The adapter never starts a thread or runs a tool, so the sandbox/approval
