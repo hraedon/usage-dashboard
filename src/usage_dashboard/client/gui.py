@@ -571,8 +571,10 @@ class DashboardGui:
             # worker has shown it to be off (a Pi on cellular has no time
             # sync). Local for the sleep schedule; UTC for the countdowns.
             shift = timedelta(seconds=self._clock_correction())
-            now = datetime.now() + shift
+            # Local time is converted from the corrected instant, so a clock
+            # stuck on the far side of a DST change still gets the right hour.
             self._utc_now = datetime.now(timezone.utc) + shift
+            now = self._utc_now.astimezone().replace(tzinfo=None)
             # Resolve the active schedule each frame so a remote schedule change
             # (picked up by the fetcher) takes effect without a restart.
             self._schedule = (
