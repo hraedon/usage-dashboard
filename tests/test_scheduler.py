@@ -1148,6 +1148,21 @@ class TestRefreshHonoursRateLimit:
         # The loop waits as long as a refresh does.
         assert scheduler._is_blocked(Provider.OLLAMA, scheduler._now() + timedelta(seconds=880))
 
+    def test_a_late_success_cannot_shorten_the_wait(self, tmp_path):
+        # A poll already in flight can finish after a refresh was told to wait.
+        db = Database(str(tmp_path / "sched.db"))
+        db.initialize()
+        scheduler = FetchScheduler(db)
+        limited = MagicMock(side_effect=FetchRateLimitError("429", retry_after_seconds=7200))
+        tasks = [(Provider.CLAUDE, limited)]
+        scheduler._get_fetch_tasks = lambda: tasks  # type: ignore[method-assign]
+        scheduler.fetch_now()
+        scheduler._fetch_one(Provider.CLAUDE, MagicMock(return_value=_make_reading()))
+        assert scheduler._is_blocked(Provider.CLAUDE, scheduler._now() + timedelta(seconds=7100))
+        assert scheduler._seconds_until_next_due(tasks) > 1700
+        scheduler.fetch_now()
+        assert limited.call_count == 1
+
     def test_an_idle_loop_ticks_often_enough_to_stay_healthy(self, tmp_path):
         db = Database(str(tmp_path / "sched.db"))
         db.initialize()
