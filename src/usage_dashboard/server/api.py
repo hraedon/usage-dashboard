@@ -78,6 +78,12 @@ LEGACY_ALIAS_PREFIX = ""
 # the single external `/api` rule cannot reach them; the guard enforces that a
 # declared-internal route is NOT covered by the external ingress.
 EXPOSURE_KEY = "x-exposure"
+
+# The only path prefixes a public host may route. The manifests live in the
+# homelab repo, whose scripts/check-usage-dashboard-routes.py holds the live
+# routes to this same list; change both together. The entries after `/api` are
+# the legacy aliases, which stay until every Pi uses /api/v1.
+PUBLIC_PREFIXES = ("/api", "/readings", "/schedule", "/refresh", "/history")
 EXPOSURE_EXTERNAL = "external"
 EXPOSURE_INTERNAL_ONLY = "internal-only"
 

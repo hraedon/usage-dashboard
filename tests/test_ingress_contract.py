@@ -1,46 +1,21 @@
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 from usage_dashboard.server.api import (
     EXPOSURE_EXTERNAL,
     EXPOSURE_INTERNAL_ONLY,
     EXPOSURE_KEY,
+    PUBLIC_PREFIXES,
     create_app,
 )
 from usage_dashboard.server.db import Database
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-INGRESS_MANIFEST = REPO_ROOT / "k8s" / "server-ingress.yaml"
-EXTERNAL_INGRESS_NAME = "usage-dashboard-readings-ext"
-
-# The external ingress is the public, bearer-protected surface. /dashboard is
-# deliberately unauthenticated (the private-network phone view) and must never
-# be reachable on it — a bare `/` prefix would expose it. The contract:
-# every authed route is routed here, and no unauthed route is. Coverage is
-# by Ingress Prefix semantics, so the single `/api` rule routes the whole
-# versioned surface without the list having to grow. See
-# plans/003-versioned-api-and-ingress-contract.md (WI-024, Plan 003 WP-3).
-
-# pyyaml is not a project dependency, so the manifest is parsed with a small,
-# strict reader tuned to this file's shape (two `---`-separated Ingress docs,
-# `path:` / `pathType:` pairs under `rules[].http.paths`). The bite-test in the
-# WI-024 report verifies this reader actually inspects the manifest.
-_DOC_SEP = re.compile(r"(?m)^---\s*$")
-_META_NAME = re.compile(r"(?m)^metadata:\s*\n\s+name:\s*(\S+)\s*$")
-_PATH_ENTRY = re.compile(r"(?m)^\s+-\s+path:\s*(\S+)\s*\n\s+pathType:\s*(\S+)")
-
-
-def _external_paths(text: str) -> dict[str, str]:
-    for doc in _DOC_SEP.split(text):
-        name = _META_NAME.search(doc)
-        if name and name.group(1) == EXTERNAL_INGRESS_NAME:
-            return {path: ptype for path, ptype in _PATH_ENTRY.findall(doc)}
-    raise AssertionError(
-        f"{EXTERNAL_INGRESS_NAME!r} not found in {INGRESS_MANIFEST}; the "
-        "external ingress contract cannot be checked without it"
-    )
+# The public host is the bearer-protected surface. /dashboard is deliberately
+# unauthenticated (the private-network phone view) and must never be reachable
+# on it: a bare `/` prefix would expose it. The contract: every route declared
+# external is covered by PUBLIC_PREFIXES, and no unauthenticated or
+# internal-only route is. The live routes are held to the same list in the
+# homelab repo (scripts/check-usage-dashboard-routes.py), where they are
+# deployed from. See plans/003-versioned-api-and-ingress-contract.md.
 
 
 def _covered_by(path: str, prefixes: set[str]) -> bool:
@@ -143,28 +118,19 @@ class TestIngressContract:
     def test_every_authenticated_route_is_routed_externally(self, tmp_path):
         app = self._app(tmp_path)
         external, _internal, _undeclared = _exposure_split(app)
-        paths = _external_paths(INGRESS_MANIFEST.read_text())
-        non_prefix = {p for p, t in paths.items() if t != "Prefix"}
-        assert not non_prefix, (
-            f"external ingress {EXTERNAL_INGRESS_NAME!r} has non-Prefix paths "
-            f"{sorted(non_prefix)}; coverage below assumes Prefix semantics"
-        )
-        prefixes = set(paths)
-        missing = {p for p in external if not _covered_by(p, prefixes)}
+        missing = {p for p in external if not _covered_by(p, set(PUBLIC_PREFIXES))}
         assert not missing, (
-            f"authenticated routes missing from external ingress "
-            f"{EXTERNAL_INGRESS_NAME!r}: {sorted(missing)} — the Pi fleet would "
-            f"404 on these until k8s/server-ingress.yaml is updated"
+            f"external routes not covered by PUBLIC_PREFIXES: {sorted(missing)} "
+            f"— the Pi fleet would 404 on these"
         )
 
     def test_no_unauthenticated_route_is_routed_externally(self, tmp_path):
         app = self._app(tmp_path)
         _authed, unauthed = _auth_split(app)
-        paths = _external_paths(INGRESS_MANIFEST.read_text())
-        leaked = {p for p in unauthed if _covered_by(p, set(paths))}
+        leaked = {p for p in unauthed if _covered_by(p, set(PUBLIC_PREFIXES))}
         assert not leaked, (
-            f"unauthenticated routes exposed on external ingress "
-            f"{EXTERNAL_INGRESS_NAME!r}: {sorted(leaked)} — /dashboard is the "
+            f"unauthenticated routes covered by PUBLIC_PREFIXES: "
+            f"{sorted(leaked)} — /dashboard is the "
             f"private-network phone view and must stay off the public host"
         )
 
@@ -224,8 +190,7 @@ class TestExposureIsDeclaredNotInferred:
 
     def test_declared_internal_only_routes_are_not_externally_covered(self, tmp_path):
         _ext, internal, _und = _exposure_split(self._app(tmp_path))
-        prefixes = set(_external_paths(INGRESS_MANIFEST.read_text()))
-        leaked = {p for p in internal if _covered_by(p, prefixes)}
+        leaked = {p for p in internal if _covered_by(p, set(PUBLIC_PREFIXES))}
         assert not leaked, (
             f"routes declared internal-only but reachable on the external "
             f"ingress: {sorted(leaked)}"
