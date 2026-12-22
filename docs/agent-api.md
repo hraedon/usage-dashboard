@@ -96,6 +96,10 @@ Only reported windows appear: weekly-only accounts do not acquire an invented
 session limit. Scoped names are provider labels, not a verified model catalog.
 OpenCode's extra `Monthly` window is normalized as an active account-wide limit,
 even though the legacy reading schema stores it in `scoped_limits`.
+Antigravity's account windows cover the shared Gemini pool. Gemini 4 Argon can
+appear as a scoped weekly window. Quota for Antigravity-hosted Claude and GPT
+models is available through the native Antigravity query in the
+[harness guide](harness-usage.md).
 An exhausted inactive scoped limit returns `scope_selection_required`, because
 this endpoint does not select a model. `is_active` comes from the provider's
 reading; absence is not proof a limit cannot constrain a particular model.

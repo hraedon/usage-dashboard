@@ -34,6 +34,10 @@ SQLite storage.
 
 ### API
 
+**Harness usage:** [start here](docs/harness-usage.md) for the usage skills for
+Claude Code, Codex, Antigravity, OpenCode, and ZCode. The guide maps each harness
+to its dashboard account and shows what can be queried from the local harness.
+
 **Agents:** use [`GET /api/v1/agent/capacity`](docs/agent-api.md) for structured
 account capacity, freshness, quota windows and assessment reasons. An optional
 read-only agent token avoids sharing the refresh-capable dashboard credential.

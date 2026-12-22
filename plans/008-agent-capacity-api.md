@@ -58,6 +58,12 @@ Follow-on under the owner's estate-improvement authorization: ship
 operator-provided URL and token from environment variables. Do not duplicate the
 server's policy or introduce a scheduler in the client.
 
+The 2026-11-21 harness discovery follow-on documents the existing quota mapping
+and adds workspace skills for Claude Code, Codex, Antigravity, OpenCode and
+ZCode. The skills link to native usage sources for local activity and quotas.
+The ZCode local App Usage helper calls its bundled App Server over stdio and
+returns its aggregate results.
+
 Deferred: plan metadata, structured wallet amounts in the agent API,
 empirical duration/consumption estimates,
 MCP wrappers, account-specific access grants and coordinator admission.
