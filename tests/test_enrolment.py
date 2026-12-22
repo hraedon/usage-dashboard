@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ from usage_dashboard.server.enrolment import (
 )
 from usage_dashboard.server.scheduler import FetchScheduler
 from usage_dashboard.server.token_store import TokenStore
+from usage_dashboard.shared.models import Provider
 
 API_KEY = "test-secret-key"
 
@@ -207,6 +209,26 @@ class TestCodexJob:
         snapshot = service.get_job(job["job_id"]).to_dict()
         assert snapshot["state"] == "failed"
         assert events == ["resume"]
+
+    def test_login_recovers_from_an_earlier_failed_resume(
+        self, store: TokenStore, tmp_path, monkeypatch
+    ):
+        # The first resume fails, so the scheduler stays paused with no client
+        # and the next pause has nothing to close. That login must still bring
+        # the tile back (WI-042).
+        self._patch_cli(monkeypatch, lambda emit: emit("done"))
+        db = Database(str(tmp_path / "codex.db"))
+        db.initialize()
+        factory = MagicMock(side_effect=[RuntimeError("no child"), MagicMock()])
+        scheduler = FetchScheduler(db, codex_client=MagicMock(), codex_factory=factory)
+        service = EnrolmentService(
+            store, codex_pause=scheduler.pause_codex, codex_resume=scheduler.resume_codex
+        )
+        for expected in ([], [Provider.CODEX]):
+            job = service.start_codex()
+            _wait_for(lambda: service._active_id is None, what="codex job to finish")
+            assert service.get_job(job["job_id"]).to_dict()["state"] == "succeeded"
+            assert scheduler.configured_providers() == expected
 
     def test_cancel_is_refused(self, store: TokenStore):
         service = EnrolmentService(store)

@@ -308,3 +308,13 @@ def test_capacity_queries_leave_database_and_scheduler_unchanged(api):
         assert request(app, "/api/v1/agent/capacity" + query).status_code == 200
     assert list(db._conn.iterdump()) == before
     assert scheduler.mock_calls == []
+
+
+def test_exhausted_ollama_monthly_allowance_is_an_account_block():
+    result = assess(reading(
+        provider=Provider.OLLAMA, session_percent=None, session_resets_at=None,
+        weekly_percent=None, weekly_resets_at=None,
+        scoped_limits=[ScopedLimit("Monthly", 100, NOW + timedelta(days=1))],
+    ))
+    assert result.assessment == "known_blocked"
+    assert result.windows[0].scope == "account"

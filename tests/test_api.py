@@ -1079,3 +1079,34 @@ class TestVersionedApiSurface:
             f"versioned routes with no legacy alias: {sorted(legacy_of - paths)}"
         )
         assert versioned, "no versioned routes registered at all"
+
+
+class TestSchedulerHealth:
+    """WI-045: /health backs the liveness probe, so it must fail when polling
+    has stopped; it used to answer ok for a server that would never poll again."""
+
+    def test_health_follows_the_scheduler(self, tmp_path):
+        db = Database(str(tmp_path / "health.db"))
+        db.initialize()
+        scheduler = MagicMock()
+        app = create_app(API_KEY, db, scheduler=scheduler)
+
+        async def _test():
+            async with _client(app) as client:
+                scheduler.is_healthy.return_value = True
+                assert (await client.get("/health")).status_code == 200
+                scheduler.is_healthy.return_value = False
+                assert (await client.get("/health")).status_code == 503
+
+        asyncio.run(_test())
+
+
+def test_dashboard_says_how_old_a_stale_reading_is():
+    now = datetime(2026, 1, 15, 8, 0, 0)
+    old = _make_reading(
+        fetched_at=now - timedelta(hours=20), stale=True, status=ReadingStatus.STALE
+    )
+    fresh = _make_reading(provider=Provider.ZAI, fetched_at=now - timedelta(minutes=4))
+    text = _render_dashboard_html([old, fresh], now)
+    assert "(20h ago)" in text
+    assert "(4m ago)" in text

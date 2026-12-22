@@ -270,6 +270,15 @@ def _reading_time_utc(reading: Reading) -> datetime:
     )
 
 
+def _age_text(fetched: datetime, now: datetime) -> str:
+    minutes = max(0, -_seconds_until_reset(fetched, now)) // 60
+    if minutes < 60:
+        return f"{minutes}m ago"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // (24 * 60)}d ago"
+
+
 def _account_rows(reading: Reading, now: datetime, label: str = "") -> str:
     prefix = f"{label} " if label else ""
     rows = ""
@@ -290,7 +299,8 @@ def _account_rows(reading: Reading, now: datetime, label: str = "") -> str:
     timestamp = fetched.isoformat().replace("+00:00", "Z")
     rows += (
         f'<div class="reading-time">{html.escape(prefix)}Reading time '
-        f'<time datetime="{timestamp}">{fetched:%Y-%m-%d %H:%M:%S} UTC</time></div>'
+        f'<time datetime="{timestamp}">{fetched:%Y-%m-%d %H:%M:%S} UTC</time> '
+        f"({_age_text(fetched, now)})</div>"
     )
     return rows
 
@@ -465,7 +475,7 @@ def _same_api_key(supplied: str, expected: str) -> bool:
 
 
 # Request bodies for the enrolment routes. Module level, not local to
-# create_app: the module's  postpones
+# create_app: the module's `from __future__ import annotations` postpones
 # annotation evaluation, and FastAPI resolves parameter annotations in module
 # scope — a locally-defined model is invisible there and degrades to a query
 # parameter (the 422 this comment replaces).
@@ -783,6 +793,10 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+        # The liveness probe: fail only when polling itself has stopped, so
+        # the pod is restarted. A failing provider is not a dead server.
+        if scheduler is not None and not scheduler.is_healthy():
+            raise HTTPException(status_code=503, detail="scheduler stopped")
         return {"status": "ok"}
 
     # Mount the authenticated surface twice: canonically under /api/v1, and at

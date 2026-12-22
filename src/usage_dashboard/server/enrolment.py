@@ -569,10 +569,15 @@ class EnrolmentService:
             job.emit("Codex enrolment CLI completed.")
             job.finish(0)
         finally:
-            if paused and self._codex_resume is not None:
+            # Resume even when this job paused nothing: an earlier resume may
+            # have failed and left the scheduler paused with no client, and
+            # this login is what brings it back. A no-op when not paused.
+            if self._codex_resume is not None:
                 try:
-                    self._codex_resume()
-                    job.emit("Codex App Server client resumed.")
+                    if self._codex_resume():
+                        job.emit("Codex App Server client resumed.")
+                    elif paused:
+                        job.emit("WARNING: nothing to resume; the Codex tile stays paused.")
                 except Exception:  # noqa: BLE001 - report, but the job outcome stands
                     logger.exception("codex resume failed after enrolment")
                     job.emit("WARNING: resume failed; the Codex tile stays paused.")
