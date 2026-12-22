@@ -90,6 +90,15 @@ class _ProviderSchedule:
     # never the one the provider asked for.
     rate_limited_until: datetime | None = None
 
+    @property
+    def due_at(self) -> datetime:
+        """When the loop may poll next. A 429's wait is kept apart from
+        ``next_due`` and only ever read here, so no other outcome (a slower
+        fetch finishing late, a failed write) can shorten it."""
+        if self.rate_limited_until is None:
+            return self.next_due
+        return max(self.next_due, self.rate_limited_until)
+
 
 class FetchScheduler:
     def __init__(
@@ -197,7 +206,7 @@ class FetchScheduler:
         sched = self._schedules.get(provider)
         if sched is None:
             return False
-        return now < sched.next_due
+        return now < sched.due_at
 
     def schedule_snapshot(self) -> dict[Provider, dict[str, Any]]:
         """Observability view of per-provider frequency and freshness."""
@@ -533,11 +542,9 @@ class FetchScheduler:
             try:
                 return fetch_fn()
             except FetchRateLimitError as exc:
-                sched = self._schedule(provider)
-                sched.rate_limited_until = self._now() + timedelta(
+                self._schedule(provider).rate_limited_until = self._now() + timedelta(
                     seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
                 )
-                sched.next_due = max(sched.next_due, sched.rate_limited_until)
                 raise
 
         try:
@@ -547,8 +554,6 @@ class FetchScheduler:
             sched.failures += 1
             sched.interval = self._failure_backoff(provider, sched.failures, exc)
             sched.next_due = self._now() + timedelta(seconds=sched.interval)
-            if sched.rate_limited_until is not None:
-                sched.next_due = max(sched.next_due, sched.rate_limited_until)
             logger.exception(
                 "Could not record the %s fetch; retrying in %.0fs",
                 provider.value,
@@ -656,7 +661,7 @@ class FetchScheduler:
         if not tasks:
             return min(self._poll_floor, _MAX_SLEEP_SECONDS)
         now = self._now()
-        earliest = min(self._schedule(provider).next_due for provider, _ in tasks)
+        earliest = min(self._schedule(provider).due_at for provider, _ in tasks)
         secs = (earliest - now).total_seconds()
         return max(_MIN_SLEEP_SECONDS, min(secs, _MAX_SLEEP_SECONDS))
 
@@ -668,7 +673,7 @@ class FetchScheduler:
             for provider, fetch_fn in tasks:
                 if self._stop_event.is_set():
                     return
-                if now >= self._schedule(provider).next_due:
+                if now >= self._schedule(provider).due_at:
                     self._fetch_one(provider, fetch_fn)
                     self._last_progress = time.monotonic()
             self._maybe_prune(now)
