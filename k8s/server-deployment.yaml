@@ -62,11 +62,12 @@ spec:
             #   value: "240000000"
             # - name: ZAI_WEEK_TOKENS_CRIT
             #   value: "285000000"
-            - name: OLLAMA_COOKIE
+            # Ollama API key for the documented /api/balance endpoint (Plan 012).
+            - name: OLLAMA_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: server-secrets
-                  key: ollama-cookie
+                  key: ollama-api-key
                   optional: true
             # OpenCode Go needs both halves; either alone leaves it unconfigured.
             - name: OPENCODE_WORKSPACE_ID

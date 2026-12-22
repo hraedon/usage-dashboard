@@ -68,8 +68,8 @@ ALERT_CRIT = "crit"
 class ModelUsage:
     """A single model/tool's share of a provider's usage.
 
-    For Ollama this is parsed from the per-model segment buttons in the weekly
-    usage bar (share = segment width %, requests = data-requests). For z.ai it
+    Ollama's settings-page scrape filled this from the weekly bar's segments
+    until Plan 012; its balance API has no per-model split. For z.ai it
     comes from the TIME_LIMIT API-tools quota's usageDetails (share = share of
     used calls, requests = call count).
     """
@@ -193,7 +193,7 @@ class Reading:
     scoped_limits: list[ScopedLimit] | None = None
     # Countdown resolution (in seconds) each reset time was actually reported at, for
     # providers that publish a *relative* countdown rather than an absolute
-    # instant (ollama scrapes "Resets in 5 hours"). The fetcher recomputes an
+    # instant (OpenCode's markup fallback scrapes "Resets in 5 hours"). The fetcher recomputes an
     # absolute instant from ``now`` every poll, so it drifts forward by ~the
     # poll gap even when nothing changed. The scheduler compares such resets
     # with a tolerance of one unit (which sits between that drift and a real

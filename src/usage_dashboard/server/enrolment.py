@@ -82,6 +82,37 @@ _AUTH_WAIT = re.compile(r"Waiting for authentication \(timeout (\d+)s\)")
 # window an operator who looked away can scroll back through.
 _TRANSCRIPT_MAX_LINES = 400
 
+# Token-store keys. Plan 012 moved Ollama from a scraped session cookie
+# (stored under ``ollama``) to an API key under its own key, so the two can
+# never be confused; main prunes the legacy entry at startup.
+OLLAMA_STORE_KEY = "ollama_api"
+LEGACY_OLLAMA_COOKIE_KEY = "ollama"
+
+_BEARER_PREFIX_RE = re.compile(r"^(?:authorization:\s*)?bearer\s+", re.IGNORECASE)
+_COOKIE_HEADER_RE = re.compile(r"^cookie:\s*", re.IGNORECASE)
+
+
+def normalize_api_key(raw: str) -> str:
+    """An API key as pasted, minus an ``Authorization: Bearer`` prefix."""
+    return _BEARER_PREFIX_RE.sub("", raw.strip()).strip()
+
+
+def normalize_opencode_cookie(raw: str) -> str:
+    """The bare opencode.ai ``auth`` cookie value from whatever was pasted.
+
+    The fetcher sends ``Cookie: auth=<value>``, so it needs the bare value.
+    Devtools offers that, ``auth=<value>``, or the whole request header
+    (``Cookie: a=1; auth=<value>; b=2``); all three reduce to the value. A
+    paste with no ``auth`` pair is taken as the bare value, unchanged.
+    """
+    text = _COOKIE_HEADER_RE.sub("", raw.strip()).strip()
+    for part in text.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip() == "auth":
+            return value.strip()
+    return text
+
+
 # Finished jobs kept for inspection (the pane shows the last one; a short
 # history keeps a failure reportable after a retry succeeds).
 _JOB_HISTORY = 8
@@ -550,13 +581,16 @@ class EnrolmentService:
             self._notify_success(job.provider)
 
     # ------------------------------------------------------------------
-    # Ollama / OpenCode (verify-then-store paste)
+    # Ollama API key / OpenCode cookie (verify-then-store paste)
     # ------------------------------------------------------------------
 
     def submit_credential(
         self, provider: str, credential: str, workspace_id: str | None = None
     ) -> dict[str, Any]:
-        """Verify an operator-pasted session credential, then store it.
+        """Verify an operator-pasted credential, then store it.
+
+        Ollama takes an API key (Plan 012); OpenCode takes its ``auth``
+        session cookie plus the workspace id.
 
         Verification runs the real fetcher first: a credential that cannot do
         the dashboard's one job never displaces a working one (the same rule
@@ -564,15 +598,20 @@ class EnrolmentService:
         """
         if provider not in ("ollama", "opencode"):
             raise EnrolmentError("provider must be 'ollama' or 'opencode'")
-        credential = credential.strip()
+        if provider == "ollama":
+            credential = normalize_api_key(credential)
+        else:
+            credential = normalize_opencode_cookie(credential)
         if not credential:
             raise EnrolmentError("credential is empty")
         metadata: dict[str, str] | None = None
+        store_key = provider
         if provider == "ollama":
             try:
                 fetch_ollama_usage(credential)
             except Exception as exc:  # noqa: BLE001 - any fetch failure rejects
                 raise EnrolmentError(f"verification failed: {exc}") from exc
+            store_key = OLLAMA_STORE_KEY
         else:
             workspace = (workspace_id or "").strip()
             if not workspace:
@@ -584,7 +623,7 @@ class EnrolmentService:
             except Exception as exc:  # noqa: BLE001
                 raise EnrolmentError(f"verification failed: {exc}") from exc
             metadata = {"workspace_id": workspace}
-        self._token_store.save_credential(provider, credential, metadata=metadata)
+        self._token_store.save_credential(store_key, credential, metadata=metadata)
         self._notify_success(provider)
         return {"status": "stored", "provider": provider, "verified": True}
 
