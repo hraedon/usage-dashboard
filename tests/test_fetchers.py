@@ -34,7 +34,7 @@ from usage_dashboard.shared.models import (
 
 def _runtime_string_constants(path):
     """String literals a module evaluates at runtime, excluding docstrings."""
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     docstrings = set()
     for node in ast.walk(tree):
         if isinstance(
@@ -267,6 +267,38 @@ class TestParseCodexRateLimits:
         )
         assert "rateLimitsByLimitId" not in payload
         assert parse_rate_limits(payload).session_percent == 55.0
+
+    @pytest.mark.parametrize("mapped", [False, True])
+    def test_explicitly_different_limit_is_never_codex(self, mapped):
+        payload = _codex_rate_limits(primary=_window(7, self.WEEKLY_MINS), by_limit_id=mapped)
+        payload["rateLimits"]["limitId"] = "base_model_inference"
+        with pytest.raises(FetchError, match="codex limit bucket"):
+            parse_rate_limits(payload)
+
+    def test_map_without_codex_requires_identified_compatibility_bucket(self):
+        payload = _codex_rate_limits(primary=_window(4, self.WEEKLY_MINS))
+        del payload["rateLimitsByLimitId"]["codex"]
+        assert parse_rate_limits(payload).weekly_percent == 4
+        del payload["rateLimits"]["limitId"]
+        with pytest.raises(FetchError, match="codex limit bucket"):
+            parse_rate_limits(payload)
+
+    def test_legacy_anonymous_compatibility_bucket(self):
+        payload = _codex_rate_limits(primary=_window(4, self.WEEKLY_MINS), by_limit_id=False)
+        del payload["rateLimits"]["limitId"]
+        assert parse_rate_limits(payload).weekly_percent == 4
+
+    def test_reversed_windows_keep_their_reset_times(self):
+        reading = parse_rate_limits(
+            _codex_rate_limits(
+                primary=_window(4, self.WEEKLY_MINS, 1778600000),
+                secondary=_window(32, self.SESSION_MINS, 1778000000),
+            )
+        )
+        assert reading.weekly_percent == 4
+        assert reading.session_percent == 32
+        assert reading.session_resets_at == datetime(2026, 5, 5, 16, 53, 20)
+        assert reading.weekly_resets_at == datetime(2026, 5, 12, 15, 33, 20)
 
     def test_other_buckets_are_ignored(self):
         # base_model_inference sits at 7% in the fixture; folding it in would
@@ -540,7 +572,7 @@ class TestFetchZaiWeeklyTokens:
         # 2026-06 timestamp, which made an inverted (start > end) range look
         # like a valid one and hid the bug that the window started at the
         # reset instant rather than one window before it.
-        reset = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=2)
+        reset = datetime.now(timezone.utc) + timedelta(days=2)
         data = _zai_response_data()
         weekly = [
             e for e in data["data"]["limits"]
@@ -568,7 +600,7 @@ class TestFetchZaiWeeklyTokens:
         # Guard the actual production failure: a future reset time used as the
         # window start returns HTTP 200 with tokensUsage=None, so the line just
         # never appeared. Assert we never issue such a request.
-        reset = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=6)
+        reset = datetime.now(timezone.utc) + timedelta(days=6)
         data = _zai_response_data()
         weekly = [
             e for e in data["data"]["limits"]

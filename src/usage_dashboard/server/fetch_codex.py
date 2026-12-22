@@ -91,16 +91,21 @@ def _select_bucket(payload: dict[str, Any]) -> dict[str, Any]:
     """Return the Codex limit bucket, preferring the per-limit-id map.
 
     ``rateLimitsByLimitId["codex"]`` is authoritative; ``rateLimits`` is the
-    compatibility shape for responses that lack the map.
+    compatibility shape. Accept an anonymous fallback only for legacy
+    responses without a per-limit map.
     """
     by_id = payload.get("rateLimitsByLimitId")
     if isinstance(by_id, dict):
         bucket = by_id.get(_CODEX_LIMIT_ID)
         if isinstance(bucket, dict):
-            return bucket
+            if bucket.get("limitId") in (None, _CODEX_LIMIT_ID):
+                return bucket
+            raise FetchError("Codex rate-limit response parse error: invalid codex limit bucket")
     bucket = payload.get("rateLimits")
     if isinstance(bucket, dict):
-        return bucket
+        limit_id = bucket.get("limitId")
+        if limit_id == _CODEX_LIMIT_ID or (limit_id is None and not by_id):
+            return bucket
     raise FetchError("Codex rate-limit response parse error: no codex limit bucket")
 
 
@@ -112,6 +117,17 @@ def parse_rate_limits(payload: dict[str, Any]) -> Reading:
     bucket = _select_bucket(payload)
     primary = bucket.get("primary")
     secondary = bucket.get("secondary")
+
+    # When both durations identify distinct windows, follow them even if
+    # the slots are reversed. Keep the reset paired with its percentage.
+    primary_minutes = _window_minutes(primary)
+    secondary_minutes = _window_minutes(secondary)
+    if (
+        primary_minutes is not None
+        and secondary_minutes is not None
+        and 0 < secondary_minutes < _WEEKLY_MIN_MINUTES <= primary_minutes
+    ):
+        primary, secondary = secondary, primary
 
     session_percent, session_resets_at = _extract_window(primary)
     weekly_percent, weekly_resets_at = _extract_window(secondary)
