@@ -547,7 +547,8 @@ class FetchScheduler:
                     seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
                 )
                 # Two overlapping fetches can both be refused: keep the longer.
-                sched.rate_limited_until = max(sched.rate_limited_until or until, until)
+                with self._update_lock:
+                    sched.rate_limited_until = max(sched.rate_limited_until or until, until)
                 raise
 
         try:
