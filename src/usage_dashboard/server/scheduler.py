@@ -542,9 +542,12 @@ class FetchScheduler:
             try:
                 return fetch_fn()
             except FetchRateLimitError as exc:
-                self._schedule(provider).rate_limited_until = self._now() + timedelta(
+                sched = self._schedule(provider)
+                until = self._now() + timedelta(
                     seconds=exc.retry_after_seconds or self._rate_limit_default_seconds
                 )
+                # Two overlapping fetches can both be refused: keep the longer.
+                sched.rate_limited_until = max(sched.rate_limited_until or until, until)
                 raise
 
         try:
