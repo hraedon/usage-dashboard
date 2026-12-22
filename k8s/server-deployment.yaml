@@ -33,6 +33,15 @@ spec:
                   name: server-secrets
                   key: agent-api-key
                   optional: true
+            # Plan 010: optional read-only credential scoped to the readings
+            # route, carried by a Pi's cellular readings worker across the
+            # metered link. Absent = no display credential is accepted.
+            - name: DISPLAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: server-secrets
+                  key: display-api-key
+                  optional: true
             - name: DB_PATH
               value: "/data/readings.db"
             # Plan 005 Phase C (2026-11-07) removed the CLAUDE_* seed env.
@@ -53,11 +62,12 @@ spec:
             #   value: "240000000"
             # - name: ZAI_WEEK_TOKENS_CRIT
             #   value: "285000000"
-            - name: OLLAMA_COOKIE
+            # Ollama API key for the documented /api/balance endpoint (Plan 012).
+            - name: OLLAMA_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: server-secrets
-                  key: ollama-cookie
+                  key: ollama-api-key
                   optional: true
             # OpenCode Go needs both halves; either alone leaves it unconfigured.
             - name: OPENCODE_WORKSPACE_ID
