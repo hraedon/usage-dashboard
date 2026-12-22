@@ -545,6 +545,8 @@ class FetchScheduler:
             sched.failures += 1
             sched.interval = self._failure_backoff(provider, sched.failures, exc)
             sched.next_due = self._now() + timedelta(seconds=sched.interval)
+            if sched.rate_limited_until is not None:
+                sched.next_due = max(sched.next_due, sched.rate_limited_until)
             logger.exception(
                 "Could not record the %s fetch; retrying in %.0fs",
                 provider.value,
@@ -650,7 +652,7 @@ class FetchScheduler:
         self, tasks: list[tuple[Provider, Callable[[], Reading]]]
     ) -> float:
         if not tasks:
-            return self._poll_floor
+            return min(self._poll_floor, _MAX_SLEEP_SECONDS)
         now = self._now()
         earliest = min(self._schedule(provider).next_due for provider, _ in tasks)
         secs = (earliest - now).total_seconds()
