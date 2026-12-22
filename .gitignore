@@ -19,7 +19,13 @@ plans/design/
 *.pem
 *.key
 
-.claude/
+# Keep local Claude configuration private while tracking the workspace skill.
+.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/claude-code-usage/
+/.claude/skills/claude-code-usage/*
+!/.claude/skills/claude-code-usage/SKILL.md
 
 OPEN_BREADCRUMBS.txt
 

@@ -2,6 +2,9 @@
 
 Conventions and quick reference for agents (and humans) working on usage-dashboard.
 
+For requests to check harness usage, start with [Harness usage](docs/harness-usage.md).
+It links the five workspace skills and maps each harness to the read-only usage API.
+
 ## What this is
 
 A two-component system for monitoring AI usage across Claude, z.ai, Ollama, Codex, OpenCode Go, and Google Antigravity (Gemini / Gemini 4 Argon) providers:

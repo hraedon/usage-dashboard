@@ -9,6 +9,10 @@ export USAGE_DASHBOARD_AGENT_TOKEN='operator-provisioned-read-only-token'
 usage-dashboard capacity
 ```
 
+From a checkout with `uv`, run `uv run --locked --no-dev usage-dashboard capacity`.
+For the account IDs and native usage commands for each harness, see the
+[harness guide](harness-usage.md).
+
 `USAGE_DASHBOARD_URL` is normally the server origin. For convenience, a value
 ending in `/api/v1` or `/api/v1/` is also accepted. The command rejects
 non-HTTP(S) URLs, embedded URL credentials, query strings, fragments, and
